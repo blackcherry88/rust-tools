@@ -1,0 +1,16 @@
+[package]
+name = "hello"
+description = "Example tool; copy this as a template for new tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+common.workspace = true
+
+[lints]
+workspace = true
