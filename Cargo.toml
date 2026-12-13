@@ -17,7 +17,13 @@ common = { path = "crates/common" }
 
 # External crates
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
 clap = { version = "4", features = ["derive"] }
+nom-exif = "3"
+sha2 = "0.11"
+tempfile = "3"
+walkdir = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

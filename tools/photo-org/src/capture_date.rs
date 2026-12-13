@@ -1,0 +1,283 @@
+//! Working out the day a photo or video was taken.
+//!
+//! Folder dates must not depend on the computer the tool runs on, so every
+//! timestamp that pins down an instant is converted to one configured time
+//! zone rather than the machine's local zone.
+//!
+//! This only decides the folder. A copied file's own timestamps are carried
+//! over unchanged by `file_times`; file-system times are merely read here as
+//! the last-resort fallback for files with no embedded date.
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+use std::time::SystemTime;
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono_tz::Tz;
+use nom_exif::{
+    EntryValue, Exif, ExifDateTime, ExifTag, MediaKind, MediaParser, MediaSource, TrackInfoTag,
+};
+
+/// The time zone folder dates are computed in unless the user picks another.
+pub const DEFAULT_TIME_ZONE: Tz = chrono_tz::America::Los_Angeles;
+
+/// The calendar day a file was captured, and where that knowledge came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CaptureDate {
+    pub date: NaiveDate,
+    pub source: DateSource,
+}
+
+impl CaptureDate {
+    /// The destination folder name for this date, e.g. `2024-07-31`.
+    #[must_use]
+    pub fn folder_name(&self) -> String {
+        self.date.format("%Y-%m-%d").to_string()
+    }
+}
+
+/// Where a [`CaptureDate`] was read from, from most to least trustworthy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DateSource {
+    /// EXIF or video container metadata embedded in the file.
+    Embedded,
+    /// The file system's creation (birth) time.
+    FileCreated,
+    /// The file system's last-modified time.
+    FileModified,
+}
+
+impl fmt::Display for DateSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Embedded => "metadata",
+            Self::FileCreated => "file created time",
+            Self::FileModified => "file modified time",
+        })
+    }
+}
+
+/// Reads capture dates, reusing one metadata parser (and its buffer) across files.
+pub struct DateReader {
+    parser: MediaParser,
+    time_zone: Tz,
+}
+
+impl DateReader {
+    /// A reader that computes calendar days in `time_zone`.
+    #[must_use]
+    pub fn new(time_zone: Tz) -> Self {
+        Self {
+            parser: MediaParser::new(),
+            time_zone,
+        }
+    }
+
+    /// Returns the day `path` was captured.
+    ///
+    /// Prefers metadata embedded in the file. Falls back to the file's creation
+    /// time, then its modification time, when the file has no usable metadata.
+    pub fn read(&mut self, path: &Path) -> Result<CaptureDate> {
+        if let Some(date) = self.embedded_date(path) {
+            return Ok(CaptureDate {
+                date,
+                source: DateSource::Embedded,
+            });
+        }
+        file_system_date(path, self.time_zone)
+    }
+
+    /// The capture date recorded inside the file, if any can be found.
+    ///
+    /// Unreadable or unsupported files simply have no embedded date; the caller
+    /// falls back to file-system times.
+    fn embedded_date(&mut self, path: &Path) -> Option<NaiveDate> {
+        let zone = self.time_zone;
+        let source = MediaSource::open(path).ok()?;
+        let timestamp = match source.kind() {
+            MediaKind::Image => {
+                let exif: Exif = self.parser.parse_exif(source).ok()?.into();
+                [ExifTag::DateTimeOriginal, ExifTag::CreateDate]
+                    .into_iter()
+                    .find_map(|tag| exif.get(tag).and_then(|value| wall_clock(value, zone)))
+            }
+            MediaKind::Track => {
+                let track = self.parser.parse_track(source).ok()?;
+                track
+                    .get(TrackInfoTag::CreateDate)
+                    .and_then(|value| wall_clock(value, zone))
+            }
+        }?;
+        Some(timestamp.date())
+    }
+}
+
+/// The wall-clock time a metadata timestamp corresponds to in `zone`.
+///
+/// - Timestamps that pin down an instant — with a UTC offset (Apple's
+///   `QuickTime` creation date, EXIF with `OffsetTimeOriginal`) or in UTC (the
+///   MP4 `mvhd` box) — are converted to `zone`.
+/// - Naive EXIF times are only a reading of the camera's clock, with no zone to
+///   convert from, so they are used as is.
+fn wall_clock(value: &EntryValue, zone: Tz) -> Option<NaiveDateTime> {
+    let time = value.as_datetime()?;
+    if is_placeholder(time.into_naive()) {
+        return None;
+    }
+    Some(match time {
+        ExifDateTime::Naive(naive) => naive,
+        ExifDateTime::Aware(aware) => aware.with_timezone(&zone).naive_local(),
+    })
+}
+
+/// Unix timestamps of the zero values encoders write when no time was set.
+const PLACEHOLDER_TIMESTAMPS: [i64; 2] = [
+    -2_082_844_800, // 1904-01-01, the `QuickTime` epoch
+    0,              // 1970-01-01, the Unix epoch
+];
+
+fn is_placeholder(time: NaiveDateTime) -> bool {
+    PLACEHOLDER_TIMESTAMPS.contains(&time.and_utc().timestamp())
+}
+
+/// The file's creation time, or its modification time where creation time is
+/// unsupported, as a calendar day in `zone`.
+fn file_system_date(path: &Path, zone: Tz) -> Result<CaptureDate> {
+    let metadata =
+        fs::metadata(path).with_context(|| format!("reading metadata of {}", path.display()))?;
+    let (time, source) = if let Ok(created) = metadata.created() {
+        (created, DateSource::FileCreated)
+    } else {
+        let modified = metadata
+            .modified()
+            .with_context(|| format!("reading modified time of {}", path.display()))?;
+        (modified, DateSource::FileModified)
+    };
+    Ok(CaptureDate {
+        date: date_in(time, zone),
+        source,
+    })
+}
+
+fn date_in(time: SystemTime, zone: Tz) -> NaiveDate {
+    DateTime::<Utc>::from(time)
+        .with_timezone(&zone)
+        .date_naive()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use chrono_tz::{Asia, Europe};
+
+    use super::*;
+
+    fn naive(text: &str) -> NaiveDateTime {
+        NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S").unwrap()
+    }
+
+    fn aware(rfc3339: &str) -> EntryValue {
+        EntryValue::DateTime(DateTime::parse_from_rfc3339(rfc3339).unwrap())
+    }
+
+    #[test]
+    fn formats_folder_name_as_iso_date() {
+        let date = CaptureDate {
+            date: NaiveDate::from_ymd_opt(2024, 7, 3).unwrap(),
+            source: DateSource::Embedded,
+        };
+        assert_eq!(date.folder_name(), "2024-07-03");
+    }
+
+    #[test]
+    fn keeps_naive_exif_time_in_any_zone() {
+        let value = EntryValue::NaiveDateTime(naive("2024-07-03 23:30:00"));
+        for zone in [DEFAULT_TIME_ZONE, Asia::Tokyo] {
+            assert_eq!(wall_clock(&value, zone), Some(naive("2024-07-03 23:30:00")));
+        }
+    }
+
+    #[test]
+    fn converts_utc_timestamps_to_the_zone() {
+        let value = aware("2024-07-03T05:00:00Z");
+        assert_eq!(
+            wall_clock(&value, DEFAULT_TIME_ZONE),
+            Some(naive("2024-07-02 22:00:00"))
+        );
+        assert_eq!(
+            wall_clock(&value, Asia::Tokyo),
+            Some(naive("2024-07-03 14:00:00"))
+        );
+    }
+
+    #[test]
+    fn converts_offset_timestamps_to_the_zone() {
+        let shot_in_tokyo = aware("2024-07-03T08:00:00+09:00");
+        assert_eq!(
+            wall_clock(&shot_in_tokyo, DEFAULT_TIME_ZONE),
+            Some(naive("2024-07-02 16:00:00"))
+        );
+    }
+
+    #[test]
+    fn follows_daylight_saving_time() {
+        let winter = aware("2024-01-15T07:30:00Z"); // PST, UTC-8
+        let summer = aware("2024-07-15T07:30:00Z"); // PDT, UTC-7
+        assert_eq!(
+            wall_clock(&winter, DEFAULT_TIME_ZONE),
+            Some(naive("2024-01-14 23:30:00"))
+        );
+        assert_eq!(
+            wall_clock(&summer, DEFAULT_TIME_ZONE),
+            Some(naive("2024-07-15 00:30:00"))
+        );
+    }
+
+    #[test]
+    fn ignores_placeholder_timestamps() {
+        assert_eq!(
+            wall_clock(&aware("1904-01-01T00:00:00Z"), DEFAULT_TIME_ZONE),
+            None
+        );
+        let unix_epoch = EntryValue::NaiveDateTime(naive("1970-01-01 00:00:00"));
+        assert_eq!(wall_clock(&unix_epoch, DEFAULT_TIME_ZONE), None);
+    }
+
+    #[test]
+    fn ignores_non_time_values() {
+        assert_eq!(
+            wall_clock(&EntryValue::Text("hello".into()), DEFAULT_TIME_ZONE),
+            None
+        );
+    }
+
+    #[test]
+    fn dates_file_system_times_in_the_zone() {
+        // 2024-07-03 05:00 UTC: still July 2 in Pacific time, July 3 in London.
+        let time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_719_982_800);
+        assert_eq!(
+            date_in(time, DEFAULT_TIME_ZONE),
+            NaiveDate::from_ymd_opt(2024, 7, 2).unwrap()
+        );
+        assert_eq!(
+            date_in(time, Europe::London),
+            NaiveDate::from_ymd_opt(2024, 7, 3).unwrap()
+        );
+    }
+
+    #[test]
+    fn falls_back_to_file_system_time_without_metadata() {
+        let file = tempfile::Builder::new().suffix(".jpg").tempfile().unwrap();
+        std::fs::write(file.path(), b"not really a jpeg").unwrap();
+
+        let date = DateReader::new(DEFAULT_TIME_ZONE)
+            .read(file.path())
+            .unwrap();
+
+        assert_ne!(date.source, DateSource::Embedded);
+        assert_eq!(date.date, date_in(SystemTime::now(), DEFAULT_TIME_ZONE));
+    }
+}

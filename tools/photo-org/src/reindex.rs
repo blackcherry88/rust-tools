@@ -1,0 +1,166 @@
+//! The `index` command: create or refresh the signature file of every folder in a tree.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Result, ensure};
+use walkdir::WalkDir;
+
+use crate::folder_index::{FolderIndex, ReconcileStats};
+use crate::media::is_hidden;
+
+/// How to treat signature files that already exist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Keep existing entries; hash only new files and drop deleted ones.
+    Update,
+    /// Ignore existing entries and rehash every file.
+    Rebuild,
+}
+
+/// Something that happened while indexing, reported as it happens.
+#[derive(Debug)]
+pub enum Event {
+    /// A folder's signature file is now up to date.
+    Indexed {
+        dir: PathBuf,
+        files: usize,
+        stats: ReconcileStats,
+    },
+    /// A folder could not be indexed; indexing continued with the others.
+    Failed { path: PathBuf, error: anyhow::Error },
+}
+
+/// Totals for a whole run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub folders: usize,
+    pub failed: usize,
+}
+
+/// Creates or refreshes the signature file of `root` and of every visible
+/// folder below it that contains files.
+pub fn reindex(root: &Path, mode: Mode, mut on_event: impl FnMut(Event)) -> Result<Summary> {
+    ensure!(root.is_dir(), "{} is not a directory", root.display());
+
+    let mut summary = Summary::default();
+    let folders = WalkDir::new(root)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| entry.depth() == 0 || !is_hidden(entry.file_name()));
+
+    for folder in folders {
+        let event = match folder {
+            Ok(folder) if folder.file_type().is_dir() => match index_folder(folder.path(), mode) {
+                Ok(Some(event)) => event,
+                Ok(None) => continue,
+                Err(error) => Event::Failed {
+                    path: folder.into_path(),
+                    error,
+                },
+            },
+            Ok(_) => continue,
+            Err(error) => {
+                let path = error.path().unwrap_or(root).to_path_buf();
+                Event::Failed {
+                    path,
+                    error: error.into(),
+                }
+            }
+        };
+        match event {
+            Event::Indexed { .. } => summary.folders += 1,
+            Event::Failed { .. } => summary.failed += 1,
+        }
+        on_event(event);
+    }
+    Ok(summary)
+}
+
+/// Indexes one folder, returning `None` when it holds no files and never did.
+fn index_folder(dir: &Path, mode: Mode) -> Result<Option<Event>> {
+    let (mut index, stats) = match mode {
+        Mode::Update => FolderIndex::open(dir)?,
+        Mode::Rebuild => FolderIndex::rebuild(dir)?,
+    };
+    index.save()?;
+
+    let files = index.len();
+    let touched = files > 0 || !stats.is_empty();
+    Ok(touched.then(|| Event::Indexed {
+        dir: dir.to_path_buf(),
+        files,
+        stats,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::folder_index::INDEX_FILE_NAME;
+
+    #[test]
+    fn indexes_every_folder_with_files() {
+        let root = tempfile::tempdir().unwrap();
+        for day in ["2024-01-01", "2024-01-02"] {
+            fs::create_dir(root.path().join(day)).unwrap();
+            fs::write(root.path().join(day).join("a.jpg"), day).unwrap();
+        }
+        fs::create_dir(root.path().join("empty")).unwrap();
+
+        let summary = reindex(root.path(), Mode::Update, |_| {}).unwrap();
+
+        assert_eq!(
+            summary,
+            Summary {
+                folders: 2,
+                failed: 0
+            }
+        );
+        assert!(
+            root.path()
+                .join("2024-01-01")
+                .join(INDEX_FILE_NAME)
+                .exists()
+        );
+        assert!(!root.path().join("empty").join(INDEX_FILE_NAME).exists());
+        assert!(!root.path().join(INDEX_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn update_hashes_only_new_files() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.jpg"), "a").unwrap();
+        reindex(root.path(), Mode::Update, |_| {}).unwrap();
+        fs::write(root.path().join("b.jpg"), "b").unwrap();
+
+        let mut hashed = Vec::new();
+        reindex(root.path(), Mode::Update, |event| {
+            if let Event::Indexed { stats, .. } = event {
+                hashed.push(stats.hashed);
+            }
+        })
+        .unwrap();
+
+        assert_eq!(hashed, [1]);
+    }
+
+    #[test]
+    fn rebuild_rehashes_everything() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("a.jpg"), "a").unwrap();
+        fs::write(root.path().join("b.jpg"), "b").unwrap();
+        reindex(root.path(), Mode::Update, |_| {}).unwrap();
+
+        let mut hashed = Vec::new();
+        reindex(root.path(), Mode::Rebuild, |event| {
+            if let Event::Indexed { stats, .. } = event {
+                hashed.push(stats.hashed);
+            }
+        })
+        .unwrap();
+
+        assert_eq!(hashed, [2]);
+    }
+}
