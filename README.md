@@ -13,12 +13,21 @@ rust-tools/
 ├── crates/               # Library crates (shared utilities)
 │   └── common/           # General-purpose helpers used by tools
 └── tools/                # Binary crates (one directory per tool)
-    └── hello/            # Example tool; copy as a template
+    ├── hello/            # Example tool; copy as a template
+    └── photo-org/        # Organize photos/videos into yyyy-mm-dd folders
 ```
 
 - **`tools/<name>/`** is one binary crate per tool. Keep `main.rs` thin: parse args, call into library code, report errors.
 - **`crates/<name>/`** holds reusable libraries. Start with `common`; when a group of helpers grows (for example, file I/O, HTTP, or output formatting), split it into its own crate such as `crates/fsutil`.
 - Every directory under `crates/` and `tools/` is a workspace member automatically, so nothing needs registering.
+
+See [AGENTS.md](AGENTS.md) for the code-quality bar every change must meet.
+
+## Tools
+
+| Tool | Description |
+|---|---|
+| [photo-org](tools/photo-org/README.md) | Organize photos and videos into `yyyy-mm-dd` folders, skipping content duplicates |
 
 ## Common commands
 
