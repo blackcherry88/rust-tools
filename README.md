@@ -14,7 +14,7 @@ rust-tools/
 │   └── common/           # General-purpose helpers used by tools
 └── tools/                # Binary crates (one directory per tool)
     ├── hello/            # Example tool; copy as a template
-    └── photo-org/        # Organize photos/videos into yyyy-mm folders
+    └── photo-org/        # Organize photos/videos into yyyy/mm folders
 ```
 
 - **`tools/<name>/`** is one binary crate per tool. Keep `main.rs` thin: parse args, call into library code, report errors.
@@ -27,7 +27,7 @@ See [AGENTS.md](AGENTS.md) for the code-quality bar every change must meet.
 
 | Tool | Description |
 |---|---|
-| [photo-org](tools/photo-org/README.md) | Organize photos and videos into `yyyy-mm` folders, skipping content duplicates |
+| [photo-org](tools/photo-org/README.md) | Organize photos and videos into `yyyy/mm` folders, skipping content duplicates |
 
 ## Common commands
 

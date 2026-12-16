@@ -1,17 +1,20 @@
 # photo-org
 
-Copies photos and videos into `yyyy-mm` folders, skipping files whose content is already there. Nothing in the destination is ever overwritten or deleted.
+Copies photos and videos into `yyyy/mm` folders, skipping files whose content is already there. Existing photos and videos are preserved.
 
 ```
 Photos/
-├── 2024-07/
-│   ├── .sha256
-│   ├── IMG_0001.jpg
-│   └── IMG_0001_1.jpg   # same name, different content
-└── 2024-08/
-    ├── .sha256
-    └── clip.mov
+└── 2024/
+    ├── 07/
+    │   ├── .sha256.json
+    │   ├── IMG_0001.jpg
+    │   └── IMG_0001_1.jpg   # same name, different content
+    └── 08/
+        ├── .sha256.json
+        └── clip.mov
 ```
+
+`organize` leaves existing `yyyy-mm` folders in place. It checks for duplicates only in the target `yyyy/mm` folder, so importing the same photos again can create a second copy.
 
 ## Install
 
@@ -24,9 +27,11 @@ cargo install --path tools/photo-org
 ```sh
 photo-org organize ~/Downloads/phone ~/Photos --dry-run   # preview, change nothing
 photo-org organize ~/Downloads/phone ~/Photos             # copy
+photo-org organize ~/Downloads/phone ~/Photos --save-every 25  # save indexes every 25 copies
 photo-org organize ~/trip ~/Photos --timezone Asia/Tokyo  # folder dates in another zone
-photo-org index ~/Photos                                  # create/update every .sha256
-photo-org index ~/Photos/2024-07 --rebuild                # rehash a folder from scratch
+photo-org index ~/Photos --dry-run                        # scan and hash without saving
+photo-org index ~/Photos                                  # update every .sha256.json
+photo-org index ~/Photos/2024/07 --rebuild                # rehash a folder from scratch
 ```
 
 `organize` searches the source recursively and skips hidden files and folders. It exits with an error if any file failed; the other files are still copied.
@@ -41,13 +46,28 @@ photo-org index ~/Photos/2024-07 --rebuild                # rehash a folder from
 
 **Duplicates.** Two files are the same if their SHA-256 matches. Duplicates are only checked within one date folder, not across the whole library. A different file with a name that's already taken gets a numbered suffix (`IMG_0001_1.jpg`).
 
-**Signature files.** Each date folder has a `.sha256` file in `sha256sum` format, so you can check it with:
+## Signature files
 
-```sh
-cd ~/Photos/2024-07 && shasum -a 256 -c .sha256
+`organize` updates the index in memory after each copy. By default, it saves all changed indexes after every **100 successful copies** across all months and saves any remaining changes at the end. Set `--save-every N` to any positive integer. Duplicates and failed copies do not count. A dry run never writes indexes.
+
+Each folder has a `.sha256.json` index keyed by filename. Both `index` and `organize` reuse a destination file's SHA-256 when its byte size and exact modification time match the saved values. A change in either value triggers a fresh hash, even if the modification time moved backwards. Deleted files drop out of the index. An unchanged folder keeps its existing index.
+
+```json
+{
+  "IMG_0001.jpg": {
+    "sha256": "55c64d0fcd6f9d5f7c828093857e3fdfda68478bb4e9bd24d481ef391c7804e8",
+    "checked_at": "2024-07-20T18:42:13.263449064Z",
+    "modified_at": "2024-07-12T09:30:00Z",
+    "size_bytes": 5
+  }
+}
 ```
 
-`organize` and `index` create the file if it is missing and keep it in step with the folder: files not yet listed are hashed, and entries for deleted files are dropped. Listed files are not rehashed, so if you replace a file with new content under the same name, run `index --rebuild`.
+`checked_at` records the last time the contents were hashed. `modified_at` records the file's modification time at that check. Both use UTC. A metadata-only check leaves `checked_at` unchanged. During `organize`, source files are still hashed to check for duplicates.
+
+**Upgrading from plain text.** The first run hashes each file in the folders it visits to create the JSON indexes. Old `.sha256` files are left untouched and will become stale. The JSON format cannot be read by `shasum -c`.
+
+**When to rebuild.** An edit that preserves both byte size and modification time can go undetected. Run `photo-org index ~/Photos --rebuild` to recompute all hashes. This also replaces unreadable JSON indexes. A normal run reports malformed JSON and leaves it in place.
 
 ## Supported files
 
