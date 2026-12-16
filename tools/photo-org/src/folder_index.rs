@@ -259,7 +259,7 @@ mod tests {
     #[test]
     fn missing_folder_has_empty_index() {
         let root = tempfile::tempdir().unwrap();
-        let (index, stats) = FolderIndex::open(&root.path().join("2024-01-01")).unwrap();
+        let (index, stats) = FolderIndex::open(&root.path().join("2024-01")).unwrap();
         assert_eq!(index.len(), 0);
         assert!(stats.is_empty());
     }

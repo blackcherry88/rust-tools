@@ -1,14 +1,14 @@
 # photo-org
 
-Copies photos and videos into `yyyy-mm-dd` folders, skipping files whose content is already there. Nothing in the destination is ever overwritten or deleted.
+Copies photos and videos into `yyyy-mm` folders, skipping files whose content is already there. Nothing in the destination is ever overwritten or deleted.
 
 ```
 Photos/
-├── 2024-07-02/
+├── 2024-07/
 │   ├── .sha256
 │   ├── IMG_0001.jpg
 │   └── IMG_0001_1.jpg   # same name, different content
-└── 2024-07-03/
+└── 2024-08/
     ├── .sha256
     └── clip.mov
 ```
@@ -26,7 +26,7 @@ photo-org organize ~/Downloads/phone ~/Photos --dry-run   # preview, change noth
 photo-org organize ~/Downloads/phone ~/Photos             # copy
 photo-org organize ~/trip ~/Photos --timezone Asia/Tokyo  # folder dates in another zone
 photo-org index ~/Photos                                  # create/update every .sha256
-photo-org index ~/Photos/2024-07-31 --rebuild             # rehash a folder from scratch
+photo-org index ~/Photos/2024-07 --rebuild                # rehash a folder from scratch
 ```
 
 `organize` searches the source recursively and skips hidden files and folders. It exits with an error if any file failed; the other files are still copied.
@@ -44,7 +44,7 @@ photo-org index ~/Photos/2024-07-31 --rebuild             # rehash a folder from
 **Signature files.** Each date folder has a `.sha256` file in `sha256sum` format, so you can check it with:
 
 ```sh
-cd ~/Photos/2024-07-31 && shasum -a 256 -c .sha256
+cd ~/Photos/2024-07 && shasum -a 256 -c .sha256
 ```
 
 `organize` and `index` create the file if it is missing and keep it in step with the folder: files not yet listed are hashed, and entries for deleted files are dropped. Listed files are not rehashed, so if you replace a file with new content under the same name, run `index --rebuild`.

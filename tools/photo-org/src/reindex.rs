@@ -103,9 +103,9 @@ mod tests {
     #[test]
     fn indexes_every_folder_with_files() {
         let root = tempfile::tempdir().unwrap();
-        for day in ["2024-01-01", "2024-01-02"] {
-            fs::create_dir(root.path().join(day)).unwrap();
-            fs::write(root.path().join(day).join("a.jpg"), day).unwrap();
+        for month in ["2024-01", "2024-02"] {
+            fs::create_dir(root.path().join(month)).unwrap();
+            fs::write(root.path().join(month).join("a.jpg"), month).unwrap();
         }
         fs::create_dir(root.path().join("empty")).unwrap();
 
@@ -118,12 +118,7 @@ mod tests {
                 failed: 0
             }
         );
-        assert!(
-            root.path()
-                .join("2024-01-01")
-                .join(INDEX_FILE_NAME)
-                .exists()
-        );
+        assert!(root.path().join("2024-01").join(INDEX_FILE_NAME).exists());
         assert!(!root.path().join("empty").join(INDEX_FILE_NAME).exists());
         assert!(!root.path().join(INDEX_FILE_NAME).exists());
     }

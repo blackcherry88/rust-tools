@@ -1,6 +1,6 @@
 [package]
 name = "photo-org"
-description = "Organize photos and videos into yyyy-mm-dd folders, skipping content duplicates"
+description = "Organize photos and videos into yyyy-mm folders, skipping content duplicates"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

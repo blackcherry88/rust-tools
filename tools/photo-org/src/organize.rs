@@ -1,4 +1,4 @@
-//! The `organize` command: copy photos and videos into `yyyy-mm-dd` folders,
+//! The `organize` command: copy photos and videos into `yyyy-mm` folders,
 //! skipping any file whose content is already in its destination folder.
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use crate::media::{is_hidden, is_media};
 pub struct Options {
     /// Report what would happen without creating or copying anything.
     pub dry_run: bool,
-    /// The time zone that decides which `yyyy-mm-dd` folder a file belongs in.
+    /// The time zone that decides which `yyyy-mm` folder a file belongs in.
     pub time_zone: Tz,
 }
 
@@ -70,7 +70,7 @@ impl Summary {
     }
 }
 
-/// Copies every photo and video under `source` into `dest/yyyy-mm-dd/`.
+/// Copies every photo and video under `source` into `dest/yyyy-mm/`.
 ///
 /// - The date comes from the file's embedded metadata when possible, otherwise
 ///   from its file-system timestamps.
@@ -326,12 +326,12 @@ mod tests {
         }
 
         /// The single date folder all test files land in (they have no metadata,
-        /// so they are dated by their creation time: today, in the default zone).
+        /// so they are dated by their creation time: the current month, in the default zone).
         fn date_folder(&self) -> PathBuf {
             self.dest.join(
                 chrono::Utc::now()
                     .with_timezone(&DEFAULT_TIME_ZONE)
-                    .format("%Y-%m-%d")
+                    .format("%Y-%m")
                     .to_string(),
             )
         }
@@ -575,7 +575,7 @@ mod tests {
         let copied_to = organize_one(&fixture, options);
 
         // The folder follows the photo's metadata...
-        assert_eq!(copied_to, fixture.dest.join("2019-05-17").join("IMG.jpg"));
+        assert_eq!(copied_to, fixture.dest.join("2019-05").join("IMG.jpg"));
         // ...while the copy keeps the source file's own timestamps, untouched by
         // the metadata date or the time zone.
         let copied = fs::metadata(&copied_to).unwrap();
@@ -583,6 +583,38 @@ mod tests {
         if cfg!(any(target_os = "macos", windows)) {
             assert_eq!(copied.created().unwrap(), original.created().unwrap());
         }
+    }
+
+    #[test]
+    fn groups_files_from_different_days_in_the_same_month_folder() {
+        let fixture = Fixture::new();
+        fs::write(
+            fixture.source.join("early.jpg"),
+            jpeg_with_exif_date("2019:05:01 08:30:00"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.source.join("late.jpg"),
+            jpeg_with_exif_date("2019:05:28 18:00:00"),
+        )
+        .unwrap();
+
+        let summary = fixture.run(Options::default());
+
+        assert_eq!(
+            summary,
+            Summary {
+                copied: 2,
+                duplicates: 0,
+                failed: 0
+            }
+        );
+        let mut names: Vec<String> = fs::read_dir(fixture.dest.join("2019-05"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, [INDEX_FILE_NAME, "early.jpg", "late.jpg"]);
     }
 
     #[test]

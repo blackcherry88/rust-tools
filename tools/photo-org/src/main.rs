@@ -7,7 +7,7 @@ use photo_org::capture_date::DEFAULT_TIME_ZONE;
 use photo_org::organize::{self, organize};
 use photo_org::reindex::{self, reindex};
 
-/// Organize photos and videos into yyyy-mm-dd folders, skipping duplicates by content.
+/// Organize photos and videos into yyyy-mm folders, skipping duplicates by content.
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Cli {
@@ -17,7 +17,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Copy photos and videos from SOURCE (recursively) into DEST/yyyy-mm-dd/.
+    /// Copy photos and videos from SOURCE (recursively) into DEST/yyyy-mm/.
     ///
     /// Files whose content already exists in their date folder are skipped.
     /// Nothing in DEST is ever overwritten.
@@ -27,7 +27,7 @@ enum Command {
         /// Show what would be copied without changing anything.
         #[arg(long)]
         dry_run: bool,
-        /// Time zone (IANA name) that decides each file's yyyy-mm-dd folder.
+        /// Time zone (IANA name) that decides each file's yyyy-mm folder.
         ///
         /// Use the same zone every time you add to a library, wherever you run
         /// the tool, so files from the same moment always land in the same folder.
