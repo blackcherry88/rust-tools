@@ -31,10 +31,10 @@ pub struct CaptureDate {
 }
 
 impl CaptureDate {
-    /// The destination folder name for this date, e.g. `2024-07`.
+    /// The relative destination path for this date, e.g. `2024/07`.
     #[must_use]
     pub fn folder_name(&self) -> String {
-        self.date.format("%Y-%m").to_string()
+        self.date.format("%Y/%m").to_string()
     }
 }
 
@@ -184,12 +184,12 @@ mod tests {
     }
 
     #[test]
-    fn formats_folder_name_as_year_month() {
+    fn nests_the_zero_padded_month_under_the_year() {
         let date = CaptureDate {
             date: NaiveDate::from_ymd_opt(2024, 7, 3).unwrap(),
             source: DateSource::Embedded,
         };
-        assert_eq!(date.folder_name(), "2024-07");
+        assert_eq!(date.folder_name(), "2024/07");
     }
 
     #[test]

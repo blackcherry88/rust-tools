@@ -1,9 +1,10 @@
-//! The `organize` command: copy photos and videos into `yyyy-mm` folders,
+//! The `organize` command: copy photos and videos into `yyyy/mm` folders,
 //! skipping any file whose content is already in its destination folder.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -11,18 +12,23 @@ use chrono_tz::Tz;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::capture_date::{DEFAULT_TIME_ZONE, DateReader, DateSource};
-use crate::digest::Digest;
 use crate::file_times;
 use crate::folder_index::{FolderIndex, ReconcileStats};
 use crate::media::{is_hidden, is_media};
+use crate::signature::{FileStamp, Signature};
+
+/// Number of successful copies between signature saves by default.
+pub const DEFAULT_SAVE_EVERY: NonZeroUsize = NonZeroUsize::new(100).expect("100 is nonzero");
 
 /// How to run [`organize`].
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
     /// Report what would happen without creating or copying anything.
     pub dry_run: bool,
-    /// The time zone that decides which `yyyy-mm` folder a file belongs in.
+    /// The time zone that decides which `yyyy/mm` folder a file belongs in.
     pub time_zone: Tz,
+    /// Save all changed indexes after this many successful copies across folders.
+    pub save_every: NonZeroUsize,
 }
 
 impl Default for Options {
@@ -30,6 +36,7 @@ impl Default for Options {
         Self {
             dry_run: false,
             time_zone: DEFAULT_TIME_ZONE,
+            save_every: DEFAULT_SAVE_EVERY,
         }
     }
 }
@@ -37,7 +44,7 @@ impl Default for Options {
 /// Something that happened while organizing, reported as it happens.
 #[derive(Debug)]
 pub enum Event {
-    /// An existing destination folder's signature file was created or updated.
+    /// An existing destination folder's index was reconciled in memory.
     Indexed { dir: PathBuf, stats: ReconcileStats },
     /// A file was copied (or, in a dry run, would be copied).
     Copied {
@@ -70,15 +77,16 @@ impl Summary {
     }
 }
 
-/// Copies every photo and video under `source` into `dest/yyyy-mm/`.
+/// Copies every photo and video under `source` into `dest/yyyy/mm/`.
 ///
 /// - The date comes from the file's embedded metadata when possible, otherwise
 ///   from its file-system timestamps.
 /// - A file is skipped when a file with identical content (by SHA-256) is
 ///   already in its date folder. Duplicates are only detected within a folder.
 /// - Name clashes with different content get a numeric suffix (`IMG_1_1.jpg`);
-///   nothing in `dest` is ever overwritten.
-/// - Each touched folder's signature file is created or brought up to date.
+///   existing media files in `dest` are preserved.
+/// - Changed indexes are saved every [`Options::save_every`] successful copies
+///   and once more at the end, unless this is a dry run.
 ///
 /// Per-file problems are reported as [`Event::Failed`] and do not stop the run.
 pub fn organize(
@@ -163,9 +171,9 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
         let captured = self.dates.read(path)?;
         let folder = self.dest.join(captured.folder_name());
         let index = open_index(&mut self.indexes, folder, &mut self.reporter)?;
-        let digest = Digest::of_file(path)?;
+        let signature = FileStamp::read(path)?.hash(path)?;
 
-        if let Some(existing) = index.find(&digest) {
+        if let Some(existing) = index.find(&signature.sha256) {
             let existing = index.dir().join(existing);
             self.reporter.emit(Event::Duplicate {
                 from: path.to_path_buf(),
@@ -178,13 +186,15 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             .find(|name| index.is_name_free(name))
             .expect("candidate names are unbounded");
         let target = index.dir().join(&name);
-        if !self.options.dry_run {
+        let copied = if self.options.dry_run {
+            // Reserve the name and digest so later duplicates are recognized.
+            signature
+        } else {
             fs::create_dir_all(index.dir())
                 .with_context(|| format!("creating {}", index.dir().display()))?;
-            copy_atomically(path, &target)?;
-        }
-        // Recorded even in a dry run, so later duplicates in this run are recognized.
-        index.insert(name, digest);
+            copy_atomically(path, &target, signature)?
+        };
+        index.insert(name, copied);
 
         let date_source = captured.source;
         self.reporter.emit(Event::Copied {
@@ -192,6 +202,9 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             to: target,
             date_source,
         });
+        if self.reporter.summary.copied % self.options.save_every == 0 {
+            self.save_indexes();
+        }
         Ok(())
     }
 
@@ -267,24 +280,20 @@ fn candidate_names(original: &str) -> impl Iterator<Item = String> + '_ {
 ///
 /// The copy is staged under a hidden name and renamed into place, so `to`
 /// never exists half-written.
-fn copy_atomically(from: &Path, to: &Path) -> Result<()> {
-    let file_name = to.file_name().context("copy target has no file name")?;
-    let staging = to.with_file_name(format!(".{}.partial", file_name.to_string_lossy()));
-
-    let result = copy_with_times(from, &staging).and_then(|()| {
-        fs::rename(&staging, to).with_context(|| format!("moving copy into {}", to.display()))
-    });
-    if result.is_err() {
-        // Best effort: a leftover hidden staging file is harmless.
-        let _ = fs::remove_file(&staging);
-    }
-    result
-}
-
-fn copy_with_times(from: &Path, to: &Path) -> Result<()> {
-    fs::copy(from, to)
+fn copy_atomically(from: &Path, to: &Path, signature: Signature) -> Result<Signature> {
+    let dir = to.parent().context("copy target has no parent")?;
+    let staging = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("staging copy of {}", from.display()))?
+        .into_temp_path();
+    fs::copy(from, &staging)
         .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
-    file_times::copy_times(from, to)
+    file_times::copy_times(from, &staging)?;
+    signature.ensure_unchanged(from)?;
+    let copied = signature.for_copy(&staging)?;
+    staging
+        .persist_noclobber(to)
+        .with_context(|| format!("moving copy into {}", to.display()))?;
+    Ok(copied)
 }
 
 #[cfg(test)]
@@ -331,7 +340,7 @@ mod tests {
             self.dest.join(
                 chrono::Utc::now()
                     .with_timezone(&DEFAULT_TIME_ZONE)
-                    .format("%Y-%m")
+                    .format("%Y/%m")
                     .to_string(),
             )
         }
@@ -407,6 +416,36 @@ mod tests {
     }
 
     #[test]
+    fn notices_an_edited_destination_before_skipping_duplicates() {
+        let fixture = Fixture::new();
+        fixture.add_source("a.jpg", "original");
+        fixture.run(Options::default());
+        let dir = fixture.date_folder();
+        assert!(FolderIndex::open(&dir).unwrap().1.is_empty());
+        fs::write(dir.join("a.jpg"), "edited").unwrap();
+
+        let summary = fixture.run(Options::default());
+
+        assert_eq!(summary.copied, 1);
+        assert_eq!(fs::read(dir.join("a.jpg")).unwrap(), b"edited");
+        assert_eq!(fs::read(dir.join("a_1.jpg")).unwrap(), b"original");
+        assert!(FolderIndex::open(&dir).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn refuses_to_publish_a_copy_if_the_source_changed_after_hashing() {
+        let fixture = Fixture::new();
+        fixture.add_source("a.jpg", "original");
+        let source = fixture.source.join("a.jpg");
+        let signature = FileStamp::read(&source).unwrap().hash(&source).unwrap();
+        fixture.add_source("a.jpg", "edited");
+        let target = fixture.source.join("copy.jpg");
+
+        assert!(copy_atomically(&source, &target, signature).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
     fn detects_duplicates_in_existing_unindexed_folder() {
         let fixture = Fixture::new();
         fixture.add_source("new-name.jpg", "photo");
@@ -436,6 +475,78 @@ mod tests {
     }
 
     #[test]
+    fn saves_all_changed_months_every_two_copies_and_the_remainder_at_the_end() {
+        let fixture = Fixture::new();
+        let january = fixture.dest.join("2019/01").join(INDEX_FILE_NAME);
+        let february = fixture.dest.join("2019/02").join(INDEX_FILE_NAME);
+        let march = fixture.dest.join("2019/03").join(INDEX_FILE_NAME);
+        for (name, date) in [
+            ("a.jpg", "2019:01:01 12:00:00"),
+            ("b.jpg", "2019:02:01 12:00:00"),
+            ("c.jpg", "2019:03:01 12:00:00"),
+        ] {
+            fs::write(fixture.source.join(name), jpeg_with_exif_date(date)).unwrap();
+        }
+        let options = Options {
+            save_every: NonZeroUsize::new(2).unwrap(),
+            ..Options::default()
+        };
+
+        let summary = organize(&fixture.source, &fixture.dest, options, |event| {
+            if let Event::Copied { from, .. } = event {
+                if from.ends_with("a.jpg") {
+                    assert!(!january.exists());
+                }
+                if from.ends_with("c.jpg") {
+                    assert!(january.exists());
+                    assert!(february.exists());
+                    assert!(!march.exists());
+                }
+            }
+        })
+        .unwrap();
+
+        assert_eq!(summary.copied, 3);
+        assert!(march.exists());
+    }
+
+    #[test]
+    fn duplicates_and_failures_do_not_trigger_a_save() {
+        let fixture = Fixture::new();
+        fixture.add_source("a.jpg", "same");
+        fixture.add_source("b.jpg", "same");
+        let blocked = fixture.dest.join("1999/07");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join(INDEX_FILE_NAME), "invalid").unwrap();
+        fs::write(
+            fixture.source.join("c.jpg"),
+            jpeg_with_exif_date("1999:07:01 12:00:00"),
+        )
+        .unwrap();
+        fixture.add_source("d.jpg", "same");
+        let index = fixture.date_folder().join(INDEX_FILE_NAME);
+        let options = Options {
+            save_every: NonZeroUsize::new(2).unwrap(),
+            ..Options::default()
+        };
+
+        let summary = organize(&fixture.source, &fixture.dest, options, |_| {
+            assert!(!index.exists());
+        })
+        .unwrap();
+
+        assert_eq!(
+            summary,
+            Summary {
+                copied: 1,
+                duplicates: 2,
+                failed: 1
+            }
+        );
+        assert!(index.exists());
+    }
+
+    #[test]
     fn dry_run_changes_nothing() {
         let fixture = Fixture::new();
         fixture.add_source("a.jpg", "a");
@@ -443,6 +554,7 @@ mod tests {
 
         let summary = fixture.run(Options {
             dry_run: true,
+            save_every: NonZeroUsize::MIN,
             ..Options::default()
         });
 
@@ -575,7 +687,10 @@ mod tests {
         let copied_to = organize_one(&fixture, options);
 
         // The folder follows the photo's metadata...
-        assert_eq!(copied_to, fixture.dest.join("2019-05").join("IMG.jpg"));
+        assert_eq!(
+            copied_to,
+            fixture.dest.join("2019").join("05").join("IMG.jpg")
+        );
         // ...while the copy keeps the source file's own timestamps, untouched by
         // the metadata date or the time zone.
         let copied = fs::metadata(&copied_to).unwrap();
@@ -609,7 +724,7 @@ mod tests {
                 failed: 0
             }
         );
-        let mut names: Vec<String> = fs::read_dir(fixture.dest.join("2019-05"))
+        let mut names: Vec<String> = fs::read_dir(fixture.dest.join("2019").join("05"))
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();

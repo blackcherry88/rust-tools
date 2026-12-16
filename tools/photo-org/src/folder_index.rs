@@ -1,27 +1,25 @@
-//! The per-folder signature file: the SHA-256 digest of every file in one folder.
-//!
-//! The file is named [`INDEX_FILE_NAME`] and uses the `sha256sum` text format,
-//! so it can be verified independently with `shasum -a 256 -c .sha256`.
+//! Per-folder JSON index of content hashes and file timestamps.
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use tempfile::NamedTempFile;
 
 use crate::digest::Digest;
 use crate::media::is_hidden;
+use crate::signature::{FileStamp, Signature};
 
 /// Name of the signature file kept in each folder.
-pub const INDEX_FILE_NAME: &str = ".sha256";
+pub const INDEX_FILE_NAME: &str = ".sha256.json";
 
 /// The content digests of the files in one folder, keyed by file name.
 #[derive(Debug)]
 pub struct FolderIndex {
     dir: PathBuf,
-    entries: BTreeMap<String, Digest>,
+    entries: BTreeMap<String, Signature>,
     /// Whether `entries` differs from what is on disk.
     dirty: bool,
 }
@@ -29,13 +27,14 @@ pub struct FolderIndex {
 /// What bringing an index up to date with its folder involved.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ReconcileStats {
-    /// Files that were not yet in the index and had to be hashed.
+    /// Files hashed because they were new, changed, or explicitly rebuilt.
     pub hashed: usize,
     /// Index entries whose file no longer exists.
     pub dropped: usize,
 }
 
 impl ReconcileStats {
+    /// Whether reconciliation reused every entry without changes.
     #[must_use]
     pub fn is_empty(self) -> bool {
         self == Self::default()
@@ -45,9 +44,9 @@ impl ReconcileStats {
 impl FolderIndex {
     /// Opens the index of `dir` and brings it up to date with the folder.
     ///
-    /// Files missing from the signature file are hashed and entries for deleted
-    /// files are dropped. A folder without a signature file — or one that does
-    /// not exist yet — starts from an empty index.
+    /// Hashes new and changed files and drops entries for deleted files.
+    /// A folder without a JSON index starts from scratch, even if it still
+    /// contains a legacy `.sha256` file.
     pub fn open(dir: &Path) -> Result<(Self, ReconcileStats)> {
         let mut index = Self::load(dir)?;
         let stats = index.reconcile()?;
@@ -80,7 +79,8 @@ impl FolderIndex {
                 return Err(error).with_context(|| format!("reading {}", path.display()));
             }
         };
-        let entries = parse(&text).with_context(|| format!("parsing {}", path.display()))?;
+        let entries =
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             entries,
@@ -88,7 +88,7 @@ impl FolderIndex {
         })
     }
 
-    /// Hashes files missing from the index and drops entries for files that are gone.
+    /// Refreshes stale entries and drops entries for files that are gone.
     fn reconcile(&mut self) -> Result<ReconcileStats> {
         let present = indexable_file_names(&self.dir)?;
 
@@ -98,11 +98,17 @@ impl FolderIndex {
 
         let mut hashed = 0;
         for name in present {
-            if !self.entries.contains_key(&name) {
-                let digest = Digest::of_file(&self.dir.join(&name))?;
-                self.entries.insert(name, digest);
-                hashed += 1;
+            let path = self.dir.join(&name);
+            let file = FileStamp::read(&path)?;
+            if self
+                .entries
+                .get(&name)
+                .is_some_and(|known| known.matches(file))
+            {
+                continue;
             }
+            self.entries.insert(name, file.hash(&path)?);
+            hashed += 1;
         }
 
         let stats = ReconcileStats { hashed, dropped };
@@ -133,7 +139,7 @@ impl FolderIndex {
     pub fn find(&self, digest: &Digest) -> Option<&str> {
         self.entries
             .iter()
-            .find_map(|(name, known)| (known == digest).then_some(name.as_str()))
+            .find_map(|(name, known)| (known.sha256 == *digest).then_some(name.as_str()))
     }
 
     /// Whether `name` is unused, both in the index and on disk.
@@ -142,10 +148,15 @@ impl FolderIndex {
         !self.entries.contains_key(name) && !self.dir.join(name).exists()
     }
 
-    /// Records that the folder now holds `name` with contents `digest`.
-    pub fn insert(&mut self, name: String, digest: Digest) {
-        self.entries.insert(name, digest);
+    /// Records a copied file or reserves its name and digest during a dry run.
+    pub(crate) fn insert(&mut self, name: String, signature: Signature) {
+        self.entries.insert(name, signature);
         self.dirty = true;
+    }
+
+    /// Whether saving would create or replace the signature file.
+    pub(crate) fn needs_save(&self) -> bool {
+        self.dirty
     }
 
     /// Writes the signature file if the index changed since it was loaded.
@@ -153,14 +164,21 @@ impl FolderIndex {
     /// The file is replaced atomically, so an interrupted save never leaves a
     /// truncated signature file behind.
     pub fn save(&mut self) -> Result<()> {
-        if !self.dirty {
+        if !self.needs_save() {
             return Ok(());
         }
         let path = self.signature_path();
-        let staging = self.dir.join(format!("{INDEX_FILE_NAME}.tmp"));
-        fs::write(&staging, format(&self.entries))
-            .with_context(|| format!("writing {}", staging.display()))?;
-        fs::rename(&staging, &path).with_context(|| format!("replacing {}", path.display()))?;
+        let mut json = serde_json::to_vec_pretty(&self.entries)
+            .with_context(|| format!("encoding {}", path.display()))?;
+        json.push(b'\n');
+        let mut staging = NamedTempFile::new_in(&self.dir)
+            .with_context(|| format!("staging {}", path.display()))?;
+        staging
+            .write_all(&json)
+            .with_context(|| format!("writing {}", path.display()))?;
+        staging
+            .persist(&path)
+            .with_context(|| format!("replacing {}", path.display()))?;
         self.dirty = false;
         Ok(())
     }
@@ -174,92 +192,56 @@ impl FolderIndex {
 ///
 /// A missing directory has no files. Symlinks, subdirectories, hidden files,
 /// and names that are not valid UTF-8 are not indexed.
-fn indexable_file_names(dir: &Path) -> Result<Vec<String>> {
+fn indexable_file_names(dir: &Path) -> Result<BTreeSet<String>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(error) => return Err(error).with_context(|| format!("listing {}", dir.display())),
     };
 
-    let mut names = Vec::new();
+    let mut names = BTreeSet::new();
     for entry in entries {
         let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
-        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
-        if !is_file || is_hidden(&entry.file_name()) {
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading type of {}", entry.path().display()))?;
+        if !kind.is_file() || is_hidden(&entry.file_name()) {
             continue;
         }
         if let Ok(name) = entry.file_name().into_string() {
-            names.push(name);
+            names.insert(name);
         }
     }
     Ok(names)
 }
 
-/// Parses `sha256sum` output: one `<hex digest>  <file name>` line per file.
-///
-/// The binary-mode marker (`<hex digest> *<file name>`) is accepted too.
-fn parse(text: &str) -> Result<BTreeMap<String, Digest>> {
-    text.lines()
-        .enumerate()
-        .filter(|(_, line)| !line.trim().is_empty())
-        .map(|(number, line)| {
-            parse_line(line).with_context(|| format!("line {}: {line:?}", number + 1))
-        })
-        .collect()
-}
-
-fn parse_line(line: &str) -> Result<(String, Digest)> {
-    let (hex, rest) = line
-        .split_once(' ')
-        .context("expected `<digest>  <name>`")?;
-    let name = rest
-        .strip_prefix([' ', '*'])
-        .context("expected `<digest>  <name>`")?;
-    Ok((name.to_owned(), hex.parse()?))
-}
-
-fn format(entries: &BTreeMap<String, Digest>) -> String {
-    let mut text = String::new();
-    for (name, digest) in entries {
-        writeln!(text, "{digest}  {name}").expect("writing to a String never fails");
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs::FileTimes;
+    use std::time::{Duration, SystemTime};
+
+    use chrono::{DateTime, Utc};
+
     use super::*;
+    use crate::file_times::set_times;
+
+    const EARLIER: u64 = 1_600_000_000;
+    const LATER: u64 = 1_700_000_000;
+
+    fn write_dated(dir: &Path, contents: &str, seconds: u64) {
+        write(dir, "a.jpg", contents);
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+        set_times(&dir.join("a.jpg"), FileTimes::new().set_modified(modified)).unwrap();
+    }
 
     fn write(dir: &Path, name: &str, contents: &str) {
         fs::write(dir.join(name), contents).unwrap();
     }
 
     #[test]
-    fn formats_and_parses_sha256sum_lines() {
-        let entries = BTreeMap::from([
-            ("a b.jpg".to_owned(), Digest::of_bytes(b"a")),
-            ("c.mov".to_owned(), Digest::of_bytes(b"c")),
-        ]);
-        assert_eq!(parse(&format(&entries)).unwrap(), entries);
-    }
-
-    #[test]
-    fn parses_binary_mode_marker() {
-        let line = format!("{} *photo.jpg", Digest::of_bytes(b"x"));
-        let entries = parse(&line).unwrap();
-        assert_eq!(entries["photo.jpg"], Digest::of_bytes(b"x"));
-    }
-
-    #[test]
-    fn reports_malformed_lines() {
-        let error = parse("not-a-digest").unwrap_err();
-        assert!(format!("{error:#}").contains("line 1"));
-    }
-
-    #[test]
     fn missing_folder_has_empty_index() {
         let root = tempfile::tempdir().unwrap();
-        let (index, stats) = FolderIndex::open(&root.path().join("2024-01")).unwrap();
+        let (index, stats) = FolderIndex::open(&root.path().join("2024/01")).unwrap();
         assert_eq!(index.len(), 0);
         assert!(stats.is_empty());
     }
@@ -281,7 +263,52 @@ mod tests {
             }
         );
         let saved = fs::read_to_string(dir.path().join(INDEX_FILE_NAME)).unwrap();
-        assert_eq!(saved, format!("{}  a.jpg\n", Digest::of_bytes(b"a")));
+        let json: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        let entry = &json["a.jpg"];
+        assert_eq!(entry["sha256"], Digest::of_bytes(b"a").to_string());
+        assert_eq!(entry["size_bytes"], 1);
+        let modified: DateTime<Utc> = fs::metadata(dir.path().join("a.jpg"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .into();
+        assert_eq!(entry["modified_at"], serde_json::json!(modified));
+        assert!(serde_json::from_value::<DateTime<Utc>>(entry["checked_at"].clone()).is_ok());
+    }
+
+    #[test]
+    fn leaves_legacy_signatures_untouched_and_hashes_current_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.jpg", "new");
+        let legacy = format!("{}  a.jpg\n", Digest::of_bytes(b"old"));
+        write(dir.path(), ".sha256", &legacy);
+
+        let (mut index, stats) = FolderIndex::open(dir.path()).unwrap();
+        assert_eq!(stats.hashed, 1);
+        assert_eq!(index.find(&Digest::of_bytes(b"new")), Some("a.jpg"));
+        index.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join(".sha256")).unwrap(),
+            legacy
+        );
+        assert!(FolderIndex::open(dir.path()).unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn preserves_unchanged_signatures_across_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "trip 01.jpg";
+        write(dir.path(), name, "photo");
+        FolderIndex::open(dir.path()).unwrap().0.save().unwrap();
+        let path = dir.path().join(INDEX_FILE_NAME);
+        let original = fs::read(&path).unwrap();
+
+        let (mut index, stats) = FolderIndex::open(dir.path()).unwrap();
+        assert!(stats.is_empty());
+        assert!(!index.needs_save());
+        assert_eq!(index.find(&Digest::of_bytes(b"photo")), Some(name));
+        index.save().unwrap();
+        assert_eq!(fs::read(path).unwrap(), original);
     }
 
     #[test]
@@ -306,18 +333,64 @@ mod tests {
     }
 
     #[test]
-    fn trusts_existing_entries_until_rebuilt() {
+    fn rehashes_same_size_edits_even_when_the_timestamp_moves_backwards() {
         let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), "a.jpg", "before");
+        write_dated(dir.path(), "old", EARLIER);
+        write(dir.path(), "unchanged.jpg", "untouched");
         FolderIndex::open(dir.path()).unwrap().0.save().unwrap();
-        write(dir.path(), "a.jpg", "after");
 
-        let (reopened, _) = FolderIndex::open(dir.path()).unwrap();
-        assert_eq!(reopened.find(&Digest::of_bytes(b"before")), Some("a.jpg"));
+        for (contents, time) in [("new", LATER), ("old", EARLIER)] {
+            write_dated(dir.path(), contents, time);
+            let (mut index, stats) = FolderIndex::open(dir.path()).unwrap();
+            assert_eq!(stats.hashed, 1);
+            assert_eq!(
+                index.find(&Digest::of_bytes(contents.as_bytes())),
+                Some("a.jpg")
+            );
+            index.save().unwrap();
+            assert!(FolderIndex::open(dir.path()).unwrap().1.is_empty());
+        }
+    }
 
+    #[test]
+    fn rehashes_size_changes_with_preserved_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dated(dir.path(), "before", EARLIER);
+        FolderIndex::open(dir.path()).unwrap().0.save().unwrap();
+        write_dated(dir.path(), "after", EARLIER);
+
+        let (index, stats) = FolderIndex::open(dir.path()).unwrap();
+        assert_eq!(stats.hashed, 1);
+        assert_eq!(index.find(&Digest::of_bytes(b"after")), Some("a.jpg"));
+    }
+
+    #[test]
+    fn rebuild_detects_edits_that_preserve_size_and_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        write_dated(dir.path(), "old", EARLIER);
+        FolderIndex::open(dir.path()).unwrap().0.save().unwrap();
+        write_dated(dir.path(), "new", EARLIER);
+
+        assert!(FolderIndex::open(dir.path()).unwrap().1.is_empty());
         let (rebuilt, stats) = FolderIndex::rebuild(dir.path()).unwrap();
         assert_eq!(stats.hashed, 1);
-        assert_eq!(rebuilt.find(&Digest::of_bytes(b"after")), Some("a.jpg"));
+        assert_eq!(rebuilt.find(&Digest::of_bytes(b"new")), Some("a.jpg"));
+    }
+
+    #[test]
+    fn reports_invalid_json_and_allows_an_explicit_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.jpg", "photo");
+        write(dir.path(), INDEX_FILE_NAME, "invalid");
+        let error = FolderIndex::open(dir.path()).unwrap_err();
+        assert!(format!("{error:#}").contains(INDEX_FILE_NAME));
+        assert_eq!(
+            fs::read_to_string(dir.path().join(INDEX_FILE_NAME)).unwrap(),
+            "invalid"
+        );
+
+        FolderIndex::rebuild(dir.path()).unwrap().0.save().unwrap();
+        assert!(FolderIndex::open(dir.path()).unwrap().1.is_empty());
     }
 
     #[test]
