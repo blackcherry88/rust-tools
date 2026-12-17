@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::fs;
+use std::fs::{self, File};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,7 @@ use chrono_tz::Tz;
 use walkdir::{DirEntry, WalkDir};
 
 use crate::capture_date::{DEFAULT_TIME_ZONE, DateReader, DateSource};
+use crate::digest::Digest;
 use crate::file_times;
 use crate::folder_index::{FolderIndex, ReconcileStats};
 use crate::media::{is_hidden, is_media};
@@ -104,7 +105,7 @@ pub fn organize(
         dest,
         options,
         dates: DateReader::new(options.time_zone),
-        indexes: HashMap::new(),
+        folders: HashMap::new(),
         reporter: Reporter {
             on_event,
             summary: Summary::default(),
@@ -120,8 +121,126 @@ struct Organizer<'a, F> {
     options: Options,
     dates: DateReader,
     /// Destination folders opened so far, so each is indexed once per run.
-    indexes: HashMap<PathBuf, FolderIndex>,
+    folders: HashMap<PathBuf, DestinationFolder>,
     reporter: Reporter<F>,
+}
+
+/// A source file reserved during a dry run whose contents have not needed hashing yet.
+struct PendingCopy {
+    dest_name: String,
+    source_path: PathBuf,
+    stamp: FileStamp,
+}
+
+/// Whether a non-duplicate source file has already been hashed.
+#[derive(Clone, Copy)]
+enum UniqueFile {
+    /// Size collided with an entry in the folder, so the file was hashed and proved distinct.
+    Hashed(Signature),
+    /// No file in the folder shares this byte size, so hashing was skipped.
+    Unhashed,
+}
+
+/// Result of checking whether a source file duplicates anything in a folder.
+enum DuplicateCheck {
+    Duplicate(PathBuf),
+    Unique(UniqueFile),
+}
+
+/// One destination folder's reconciled index plus any unhashed dry-run reservations.
+struct DestinationFolder {
+    index: FolderIndex,
+    /// Populated only during `--dry-run`; real runs always hash and insert into `index`.
+    pending_dry_run: Vec<PendingCopy>,
+}
+
+impl DestinationFolder {
+    fn new(index: FolderIndex) -> Self {
+        Self {
+            index,
+            pending_dry_run: Vec::new(),
+        }
+    }
+
+    fn dir(&self) -> &Path {
+        self.index.dir()
+    }
+
+    fn has_size(&self, size_bytes: u64) -> bool {
+        self.index.has_size(size_bytes)
+            || self
+                .pending_dry_run
+                .iter()
+                .any(|pending| pending.stamp.size_bytes() == size_bytes)
+    }
+
+    fn is_name_free(&self, name: &str) -> bool {
+        self.index.is_name_free(name)
+            && !self
+                .pending_dry_run
+                .iter()
+                .any(|pending| pending.dest_name == name)
+    }
+
+    /// Checks whether `path` duplicates any file in this folder.
+    ///
+    /// Files whose byte size does not appear in the folder cannot be duplicates
+    /// and are not hashed here.
+    fn check_duplicate(&mut self, path: &Path, stamp: FileStamp) -> Result<DuplicateCheck> {
+        let size = stamp.size_bytes();
+        if !self.has_size(size) {
+            return Ok(DuplicateCheck::Unique(UniqueFile::Unhashed));
+        }
+        self.materialize_pending_size(size)?;
+        let signature = stamp.hash(path)?;
+        if let Some(existing) = self.index.find_with_size(size, &signature.sha256) {
+            return Ok(DuplicateCheck::Duplicate(self.dir().join(existing)));
+        }
+        Ok(DuplicateCheck::Unique(UniqueFile::Hashed(signature)))
+    }
+
+    /// Hashes any unhashed dry-run reservations of `size_bytes` and promotes
+    /// them into `index` so duplicate detection can compare digests.
+    fn materialize_pending_size(&mut self, size_bytes: u64) -> Result<()> {
+        let mut remaining = Vec::with_capacity(self.pending_dry_run.len());
+        let mut pending = std::mem::take(&mut self.pending_dry_run).into_iter();
+        while let Some(item) = pending.next() {
+            if item.stamp.size_bytes() != size_bytes {
+                remaining.push(item);
+                continue;
+            }
+            match item.stamp.hash(&item.source_path) {
+                Ok(signature) => self.index.insert(item.dest_name, signature),
+                Err(error) => {
+                    remaining.push(item);
+                    remaining.extend(pending);
+                    self.pending_dry_run = remaining;
+                    return Err(error);
+                }
+            }
+        }
+        self.pending_dry_run = remaining;
+        Ok(())
+    }
+
+    /// Reserves a destination name during a dry run so later duplicates and name
+    /// clashes are detected without hashing unique-size files up front.
+    fn reserve_dry_run(
+        &mut self,
+        dest_name: String,
+        source_path: &Path,
+        stamp: FileStamp,
+        unique: UniqueFile,
+    ) {
+        match unique {
+            UniqueFile::Hashed(signature) => self.index.insert(dest_name, signature),
+            UniqueFile::Unhashed => self.pending_dry_run.push(PendingCopy {
+                dest_name,
+                source_path: source_path.to_path_buf(),
+                stamp,
+            }),
+        }
+    }
 }
 
 impl<F: FnMut(Event)> Organizer<'_, F> {
@@ -170,31 +289,36 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             .context("file name is not valid UTF-8")?;
         let captured = self.dates.read(path)?;
         let folder = self.dest.join(captured.folder_name());
-        let index = open_index(&mut self.indexes, folder, &mut self.reporter)?;
-        let signature = FileStamp::read(path)?.hash(path)?;
+        let destination = open_folder(&mut self.folders, folder, &mut self.reporter)?;
+        let stamp = FileStamp::read(path)?;
 
-        if let Some(existing) = index.find(&signature.sha256) {
-            let existing = index.dir().join(existing);
-            self.reporter.emit(Event::Duplicate {
-                from: path.to_path_buf(),
-                existing,
-            });
-            return Ok(());
-        }
+        let unique = match destination.check_duplicate(path, stamp)? {
+            DuplicateCheck::Duplicate(existing) => {
+                self.reporter.emit(Event::Duplicate {
+                    from: path.to_path_buf(),
+                    existing,
+                });
+                return Ok(());
+            }
+            DuplicateCheck::Unique(unique) => unique,
+        };
 
         let name = candidate_names(original_name)
-            .find(|name| index.is_name_free(name))
+            .find(|name| destination.is_name_free(name))
             .expect("candidate names are unbounded");
-        let target = index.dir().join(&name);
-        let copied = if self.options.dry_run {
-            // Reserve the name and digest so later duplicates are recognized.
-            signature
+        let target = destination.dir().join(&name);
+
+        if self.options.dry_run {
+            destination.reserve_dry_run(name, path, stamp, unique);
         } else {
-            fs::create_dir_all(index.dir())
-                .with_context(|| format!("creating {}", index.dir().display()))?;
-            copy_atomically(path, &target, signature)?
-        };
-        index.insert(name, copied);
+            fs::create_dir_all(destination.dir())
+                .with_context(|| format!("creating {}", destination.dir().display()))?;
+            let copied = match unique {
+                UniqueFile::Hashed(signature) => copy_atomically(path, &target, signature)?,
+                UniqueFile::Unhashed => copy_and_hash_atomically(path, &target, stamp)?,
+            };
+            destination.index.insert(name, copied);
+        }
 
         let date_source = captured.source;
         self.reporter.emit(Event::Copied {
@@ -202,7 +326,7 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             to: target,
             date_source,
         });
-        if self.reporter.summary.copied % self.options.save_every == 0 {
+        if !self.options.dry_run && self.reporter.summary.copied % self.options.save_every == 0 {
             self.save_indexes();
         }
         Ok(())
@@ -212,10 +336,11 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
         if self.options.dry_run {
             return;
         }
-        for index in self.indexes.values_mut() {
-            if let Err(error) = index.save() {
+        for folder in self.folders.values_mut() {
+            debug_assert!(folder.pending_dry_run.is_empty());
+            if let Err(error) = folder.index.save() {
                 self.reporter.emit(Event::Failed {
-                    path: index.dir().to_path_buf(),
+                    path: folder.dir().to_path_buf(),
                     error,
                 });
             }
@@ -223,13 +348,13 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
     }
 }
 
-/// Returns the index of `folder`, opening and reconciling it on first use.
-fn open_index<'m, F: FnMut(Event)>(
-    indexes: &'m mut HashMap<PathBuf, FolderIndex>,
+/// Returns the destination state of `folder`, opening and reconciling its index on first use.
+fn open_folder<'m, F: FnMut(Event)>(
+    folders: &'m mut HashMap<PathBuf, DestinationFolder>,
     folder: PathBuf,
     reporter: &mut Reporter<F>,
-) -> Result<&'m mut FolderIndex> {
-    match indexes.entry(folder) {
+) -> Result<&'m mut DestinationFolder> {
+    match folders.entry(folder) {
         Entry::Occupied(entry) => Ok(entry.into_mut()),
         Entry::Vacant(entry) => {
             let (index, stats) = FolderIndex::open(entry.key())?;
@@ -239,7 +364,7 @@ fn open_index<'m, F: FnMut(Event)>(
                     stats,
                 });
             }
-            Ok(entry.insert(index))
+            Ok(entry.insert(DestinationFolder::new(index)))
         }
     }
 }
@@ -287,6 +412,47 @@ fn copy_atomically(from: &Path, to: &Path, signature: Signature) -> Result<Signa
         .into_temp_path();
     fs::copy(from, &staging)
         .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    finalize_staged_copy(from, to, staging, signature)
+}
+
+/// Copies `from` to `to` while hashing its contents in a single pass.
+///
+/// Used when no file in the destination folder has the same byte size, so the
+/// file cannot be a duplicate and does not need a separate pre-hash read.
+fn copy_and_hash_atomically(from: &Path, to: &Path, stamp: FileStamp) -> Result<Signature> {
+    let dir = to.parent().context("copy target has no parent")?;
+    let mut source = File::open(from).with_context(|| format!("opening {}", from.display()))?;
+    let permissions = source
+        .metadata()
+        .with_context(|| format!("reading metadata of {}", from.display()))?
+        .permissions();
+
+    let mut staging = tempfile::NamedTempFile::new_in(dir)
+        .with_context(|| format!("staging copy of {}", from.display()))?;
+    let (sha256, bytes_copied) = Digest::copy_and_hash(&mut source, &mut staging)
+        .with_context(|| format!("copying {} to {}", from.display(), to.display()))?;
+    drop(source);
+
+    ensure!(
+        bytes_copied == stamp.size_bytes(),
+        "{} changed while being copied",
+        from.display()
+    );
+    staging
+        .as_file()
+        .set_permissions(permissions)
+        .with_context(|| format!("setting permissions of {}", to.display()))?;
+    let staging = staging.into_temp_path();
+
+    finalize_staged_copy(from, to, staging, stamp.with_digest(sha256))
+}
+
+fn finalize_staged_copy(
+    from: &Path,
+    to: &Path,
+    staging: tempfile::TempPath,
+    signature: Signature,
+) -> Result<Signature> {
     file_times::copy_times(from, &staging)?;
     signature.ensure_unchanged(from)?;
     let copied = signature.for_copy(&staging)?;
@@ -446,6 +612,135 @@ mod tests {
     }
 
     #[test]
+    fn refuses_to_publish_a_streaming_copy_if_the_source_changed() {
+        let fixture = Fixture::new();
+        fixture.add_source("a.jpg", "original");
+        let source = fixture.source.join("a.jpg");
+        let stamp = FileStamp::read(&source).unwrap();
+        fixture.add_source("a.jpg", "edited");
+        let target = fixture.source.join("copy.jpg");
+
+        assert!(copy_and_hash_atomically(&source, &target, stamp).is_err());
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn same_size_files_with_different_content_are_both_copied_and_indexed() {
+        let fixture = Fixture::new();
+        fixture.add_source("01/IMG.jpg", "first");
+        fixture.add_source("02/IMG.jpg", "hello");
+        fixture.add_source("03/dup.jpg", "hello");
+
+        let summary = fixture.run(Options::default());
+
+        assert_eq!(
+            summary,
+            Summary {
+                copied: 2,
+                duplicates: 1,
+                failed: 0
+            }
+        );
+        assert_eq!(
+            fixture.date_folder_files(),
+            [INDEX_FILE_NAME, "IMG.jpg", "IMG_1.jpg"]
+        );
+        let (index, stats) = FolderIndex::open(&fixture.date_folder()).unwrap();
+        assert!(stats.is_empty());
+        assert_eq!(index.find(&Digest::of_bytes(b"first")), Some("IMG.jpg"));
+        assert_eq!(index.find(&Digest::of_bytes(b"hello")), Some("IMG_1.jpg"));
+    }
+
+    #[test]
+    fn dry_run_skips_hashing_until_a_size_collision_occurs() {
+        let fixture = Fixture::new();
+        fixture.add_source("a.jpg", "first");
+        fixture.add_source("b.jpg", "longer");
+        fixture.add_source("c.jpg", "first");
+
+        let (index, _) = FolderIndex::open(&fixture.date_folder()).unwrap();
+        let mut destination = DestinationFolder::new(index);
+
+        let a = fixture.source.join("a.jpg");
+        let a_stamp = FileStamp::read(&a).unwrap();
+        assert!(matches!(
+            destination.check_duplicate(&a, a_stamp).unwrap(),
+            DuplicateCheck::Unique(UniqueFile::Unhashed)
+        ));
+        destination.reserve_dry_run("a.jpg".to_owned(), &a, a_stamp, UniqueFile::Unhashed);
+
+        let b = fixture.source.join("b.jpg");
+        let b_stamp = FileStamp::read(&b).unwrap();
+        assert!(matches!(
+            destination.check_duplicate(&b, b_stamp).unwrap(),
+            DuplicateCheck::Unique(UniqueFile::Unhashed)
+        ));
+        destination.reserve_dry_run("b.jpg".to_owned(), &b, b_stamp, UniqueFile::Unhashed);
+
+        // Neither unique-size file was hashed yet.
+        assert!(destination.index.is_empty());
+        assert_eq!(destination.pending_dry_run.len(), 2);
+
+        // A second 5-byte file materializes only `a.jpg` and detects the duplicate.
+        let c = fixture.source.join("c.jpg");
+        let c_stamp = FileStamp::read(&c).unwrap();
+        match destination.check_duplicate(&c, c_stamp).unwrap() {
+            DuplicateCheck::Duplicate(existing) => {
+                assert_eq!(existing, fixture.date_folder().join("a.jpg"));
+            }
+            DuplicateCheck::Unique(_) => panic!("expected duplicate"),
+        }
+        assert_eq!(destination.index.len(), 1);
+        assert_eq!(destination.pending_dry_run.len(), 1);
+        assert_eq!(destination.pending_dry_run[0].dest_name, "b.jpg");
+    }
+
+    #[test]
+    fn dry_run_handles_name_clashes_and_same_size_collisions_without_writing() {
+        let fixture = Fixture::new();
+        fixture.add_source("01/IMG.jpg", "short");
+        fixture.add_source("02/IMG.jpg", "longer");
+        fixture.add_source("03/a.jpg", "alpha");
+        fixture.add_source("04/b.jpg", "bravo");
+        fixture.add_source("05/c.jpg", "alpha");
+
+        let mut copied_names = Vec::new();
+        let mut duplicate_targets = Vec::new();
+        let summary = organize(
+            &fixture.source,
+            &fixture.dest,
+            Options {
+                dry_run: true,
+                save_every: NonZeroUsize::MIN,
+                ..Options::default()
+            },
+            |event| match event {
+                Event::Copied { to, .. } => {
+                    copied_names.push(to.file_name().unwrap().to_string_lossy().into_owned());
+                }
+                Event::Duplicate { existing, .. } => {
+                    duplicate_targets
+                        .push(existing.file_name().unwrap().to_string_lossy().into_owned());
+                }
+                Event::Indexed { .. } | Event::Failed { .. } => {}
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            summary,
+            Summary {
+                copied: 4,
+                duplicates: 1,
+                failed: 0
+            }
+        );
+        assert_eq!(copied_names, ["IMG.jpg", "IMG_1.jpg", "a.jpg", "b.jpg"]);
+        assert_eq!(duplicate_targets, ["a.jpg"]);
+        assert!(!fixture.dest.exists());
+    }
+
+    #[test]
     fn detects_duplicates_in_existing_unindexed_folder() {
         let fixture = Fixture::new();
         fixture.add_source("new-name.jpg", "photo");
@@ -508,6 +803,16 @@ mod tests {
 
         assert_eq!(summary.copied, 3);
         assert!(march.exists());
+        for (month, name) in [("01", "a.jpg"), ("02", "b.jpg"), ("03", "c.jpg")] {
+            let dir = fixture.dest.join("2019").join(month);
+            let (index, stats) = FolderIndex::open(&dir).unwrap();
+            assert!(stats.is_empty());
+            assert_eq!(index.len(), 1);
+            assert_eq!(
+                index.find(&Digest::of_file(&dir.join(name)).unwrap()),
+                Some(name)
+            );
+        }
     }
 
     #[test]

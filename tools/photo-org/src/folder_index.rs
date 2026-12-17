@@ -134,12 +134,28 @@ impl FolderIndex {
         self.entries.is_empty()
     }
 
+    /// Whether any file in this folder has `size_bytes` bytes.
+    #[must_use]
+    pub fn has_size(&self, size_bytes: u64) -> bool {
+        self.entries
+            .values()
+            .any(|known| known.size_bytes() == size_bytes)
+    }
+
     /// The name of a file in this folder whose contents have `digest`, if any.
     #[must_use]
     pub fn find(&self, digest: &Digest) -> Option<&str> {
         self.entries
             .iter()
             .find_map(|(name, known)| (known.sha256 == *digest).then_some(name.as_str()))
+    }
+
+    /// The name of a file in this folder with both `size_bytes` and `digest`, if any.
+    #[must_use]
+    pub fn find_with_size(&self, size_bytes: u64, digest: &Digest) -> Option<&str> {
+        self.entries.iter().find_map(|(name, known)| {
+            (known.size_bytes() == size_bytes && known.sha256 == *digest).then_some(name.as_str())
+        })
     }
 
     /// Whether `name` is unused, both in the index and on disk.
@@ -400,5 +416,19 @@ mod tests {
         write(dir.path(), "late.jpg", "x");
         assert!(!index.is_name_free("late.jpg"));
         assert!(index.is_name_free("other.jpg"));
+    }
+
+    #[test]
+    fn checks_size_before_matching_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.jpg", "photo");
+        let (index, _) = FolderIndex::open(dir.path()).unwrap();
+        let digest = Digest::of_bytes(b"photo");
+
+        assert!(index.has_size(5));
+        assert!(!index.has_size(4));
+        assert_eq!(index.find_with_size(5, &digest), Some("a.jpg"));
+        assert_eq!(index.find_with_size(4, &digest), None);
+        assert_eq!(index.find_with_size(5, &Digest::of_bytes(b"other")), None);
     }
 }

@@ -44,7 +44,7 @@ photo-org index ~/Photos/2024/07 --rebuild                # rehash a folder from
 
 **File timestamps.** Each copy keeps the source file's modified time, and its creation time on macOS and Windows. They are copied unchanged; the folder date and time zone never affect them.
 
-**Duplicates.** Two files are the same if their SHA-256 matches. Duplicates are only checked within one date folder, not across the whole library. A different file with a name that's already taken gets a numbered suffix (`IMG_0001_1.jpg`).
+**Duplicates.** Two files are the same if their SHA-256 matches. `organize` checks byte size first: if no file in the target folder has the same size, a real run hashes the file while copying it in a single pass, and `--dry-run` skips hashing it unless another file of the same size appears. Duplicates are only checked within one date folder, not across the whole library. A different file with a name that's already taken gets a numbered suffix (`IMG_0001_1.jpg`).
 
 ## Signature files
 
@@ -63,7 +63,7 @@ Each folder has a `.sha256.json` index keyed by filename. Both `index` and `orga
 }
 ```
 
-`checked_at` records the last time the contents were hashed. `modified_at` records the file's modification time at that check. Both use UTC. A metadata-only check leaves `checked_at` unchanged. During `organize`, source files are still hashed to check for duplicates.
+`checked_at` records the last time the contents were hashed. `modified_at` records the file's modification time at that check. Both use UTC. A metadata-only check leaves `checked_at` unchanged. During `organize`, source files whose size matches an entry in the target folder are hashed before copying to check for duplicates; unique-size files are hashed in a single pass as they are copied (or skipped during `--dry-run` unless a size collision occurs).
 
 **Upgrading from plain text.** The first run hashes each file in the folders it visits to create the JSON indexes. Old `.sha256` files are left untouched and will become stale. The JSON format cannot be read by `shasum -c`.
 

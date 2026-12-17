@@ -40,19 +40,34 @@ impl FileStamp {
         })
     }
 
-    /// Hashes the file, rejecting changes observed during the read.
-    pub(crate) fn hash(self, path: &Path) -> Result<Signature> {
-        let signature = Signature {
-            sha256: Digest::of_file(path)?,
+    /// The file's length in bytes when this stamp was read.
+    pub(crate) fn size_bytes(self) -> u64 {
+        self.size_bytes
+    }
+
+    /// Pairs this stamp with a digest just computed from the file's contents.
+    pub(crate) fn with_digest(self, sha256: Digest) -> Signature {
+        Signature {
+            sha256,
             checked_at: Utc::now(),
             file: self,
-        };
+        }
+    }
+
+    /// Hashes the file, rejecting changes observed during the read.
+    pub(crate) fn hash(self, path: &Path) -> Result<Signature> {
+        let signature = self.with_digest(Digest::of_file(path)?);
         signature.ensure_unchanged(path)?;
         Ok(signature)
     }
 }
 
 impl Signature {
+    /// The file's length in bytes when it was hashed.
+    pub(crate) fn size_bytes(&self) -> u64 {
+        self.file.size_bytes
+    }
+
     /// Comparing exact timestamps also catches replacements with older files.
     pub(crate) fn matches(&self, file: FileStamp) -> bool {
         self.file == file
