@@ -1,9 +1,10 @@
 //! Per-folder JSON index of content hashes and file timestamps.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result};
 use tempfile::NamedTempFile;
@@ -20,8 +21,27 @@ pub const INDEX_FILE_NAME: &str = ".sha256.json";
 pub struct FolderIndex {
     dir: PathBuf,
     entries: BTreeMap<String, Signature>,
+    /// Built on the first duplicate check so `index` only needs the filename map.
+    lookup: OnceLock<ContentLookup>,
     /// Whether `entries` differs from what is on disk.
     dirty: bool,
+}
+
+#[derive(Debug, Default)]
+struct ContentLookup {
+    sizes: HashSet<u64>,
+    names: HashMap<(u64, Digest), String>,
+}
+
+impl ContentLookup {
+    fn record(&mut self, name: &str, signature: &Signature) {
+        let size = signature.size_bytes();
+        self.sizes.insert(size);
+        // Keep the first filename when the destination already contains duplicates.
+        self.names
+            .entry((size, signature.sha256))
+            .or_insert_with(|| name.to_owned());
+    }
 }
 
 /// What bringing an index up to date with its folder involved.
@@ -66,6 +86,7 @@ impl FolderIndex {
         Self {
             dir: dir.to_path_buf(),
             entries: BTreeMap::new(),
+            lookup: OnceLock::new(),
             dirty: false,
         }
     }
@@ -82,9 +103,8 @@ impl FolderIndex {
         let entries =
             serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         Ok(Self {
-            dir: dir.to_path_buf(),
             entries,
-            dirty: false,
+            ..Self::empty(dir)
         })
     }
 
@@ -92,6 +112,7 @@ impl FolderIndex {
     fn reconcile(&mut self) -> Result<ReconcileStats> {
         let present = indexable_file_names(&self.dir)?;
 
+        self.lookup.take();
         let before = self.entries.len();
         self.entries.retain(|name, _| present.contains(name));
         let dropped = before - self.entries.len();
@@ -134,12 +155,20 @@ impl FolderIndex {
         self.entries.is_empty()
     }
 
+    fn content_lookup(&self) -> &ContentLookup {
+        self.lookup.get_or_init(|| {
+            let mut lookup = ContentLookup::default();
+            for (name, signature) in &self.entries {
+                lookup.record(name, signature);
+            }
+            lookup
+        })
+    }
+
     /// Whether any file in this folder has `size_bytes` bytes.
     #[must_use]
     pub fn has_size(&self, size_bytes: u64) -> bool {
-        self.entries
-            .values()
-            .any(|known| known.size_bytes() == size_bytes)
+        self.content_lookup().sizes.contains(&size_bytes)
     }
 
     /// The name of a file in this folder whose contents have `digest`, if any.
@@ -153,9 +182,10 @@ impl FolderIndex {
     /// The name of a file in this folder with both `size_bytes` and `digest`, if any.
     #[must_use]
     pub fn find_with_size(&self, size_bytes: u64, digest: &Digest) -> Option<&str> {
-        self.entries.iter().find_map(|(name, known)| {
-            (known.size_bytes() == size_bytes && known.sha256 == *digest).then_some(name.as_str())
-        })
+        self.content_lookup()
+            .names
+            .get(&(size_bytes, *digest))
+            .map(String::as_str)
     }
 
     /// Whether `name` is unused, both in the index and on disk.
@@ -166,7 +196,13 @@ impl FolderIndex {
 
     /// Records a copied file or reserves its name and digest during a dry run.
     pub(crate) fn insert(&mut self, name: String, signature: Signature) {
-        self.entries.insert(name, signature);
+        if let Some(lookup) = self.lookup.get_mut() {
+            lookup.record(&name, &signature);
+        }
+        if self.entries.insert(name, signature).is_some() {
+            // Replacing a signature may remove the last file of its old size.
+            self.lookup.take();
+        }
         self.dirty = true;
     }
 
@@ -422,13 +458,32 @@ mod tests {
     fn checks_size_before_matching_digest() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "a.jpg", "photo");
+        write(dir.path(), "b.jpg", "film");
         let (index, _) = FolderIndex::open(dir.path()).unwrap();
         let digest = Digest::of_bytes(b"photo");
 
         assert!(index.has_size(5));
-        assert!(!index.has_size(4));
+        assert!(index.has_size(4));
+        assert!(!index.has_size(3));
         assert_eq!(index.find_with_size(5, &digest), Some("a.jpg"));
         assert_eq!(index.find_with_size(4, &digest), None);
         assert_eq!(index.find_with_size(5, &Digest::of_bytes(b"other")), None);
+    }
+
+    #[test]
+    fn updates_duplicate_lookups_when_a_signature_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.jpg");
+        write(dir.path(), "a.jpg", "photo");
+        let (mut index, _) = FolderIndex::open(dir.path()).unwrap();
+        assert!(index.has_size(5));
+
+        write(dir.path(), "a.jpg", "film");
+        let signature = FileStamp::read(&path).unwrap().hash(&path).unwrap();
+        index.insert("a.jpg".to_owned(), signature);
+
+        assert!(!index.has_size(5));
+        assert_eq!(index.find_with_size(5, &Digest::of_bytes(b"photo")), None);
+        assert_eq!(index.find_with_size(4, &signature.sha256), Some("a.jpg"));
     }
 }
