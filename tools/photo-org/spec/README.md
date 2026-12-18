@@ -1,6 +1,6 @@
 # photo-org formal specification
 
-A [Lean 4](https://lean-lang.org) model of `photo-org organize`, with machine-checked proofs that the design in [DESIGN.md](../DESIGN.md) is correct. It covers lazy size-first hashing, dry runs, and naming. It uses core Lean only; there are no dependencies.
+A [Lean 4](https://lean-lang.org) model of `photo-org organize --local`, with machine-checked proofs that the design in [DESIGN.md](../DESIGN.md) is correct. It covers lazy size-first hashing, dry runs, and naming. It uses core Lean only; there are no dependencies.
 
 ```sh
 cd tools/photo-org/spec
@@ -57,13 +57,14 @@ No proof uses `sorry`. The only axioms are Lean's standard three (`propext`, `Cl
 | Lean | Rust |
 |---|---|
 | `Group` (`hashed`, `unhashed`) | `SizeGroup` |
-| `FolderContents.groups : Nat → Group` | `FolderContents::by_size` (an empty group means an absent key) |
-| `FolderContents.added` | `FolderContents::added_names` |
+| `FolderContents` | One `ContentIndex` in `DestinationIndex::PerFolder` |
+| `FolderContents.groups : Nat → Group` | `ContentIndex::by_size` (an empty group means an absent key) |
+| `FolderContents.added` | The folder's paths in `ClaimedPaths` |
 | `Group.hashAll` | `SizeGroup::hash_all` |
 | `findName` on an appended list | `HashMap::entry(..).or_insert` (the first insertion wins) |
-| `FolderContents.scan`, `check`, `add` | `FolderContents::scan`, `check`, `add` |
-| `RunState.taken` | `!FolderContents::is_name_free` |
-| `Env.fresh` | `candidate_names(..).find(is_name_free)` |
+| `FolderContents.scan`, `check`, `add` | `ContentIndex::of_folder`, `check`, `add` |
+| `RunState.taken` | `!ClaimedPaths::is_free` |
+| `Env.fresh` | `candidate_names(..).find(ClaimedPaths::is_free)` |
 | `step`, `stepContents` | `Organizer::try_copy_file` |
 | `run`, `organize` | `Organizer::copy_tree`, `organize` |
 | `RunState.lib` / `disk` | The library as the run sees it / what is actually written |
@@ -75,6 +76,7 @@ The model checks the algorithm, not the I/O. These parts are abstracted away and
 - **Errors.** Unreadable files, sources that change mid-copy (`FileStamp`), and `Event::Failed` are not modeled; the model covers runs in which every file succeeds. In Rust, a failure leaves a folder's `norm` unchanged, because `hash_all` is all-or-nothing.
 - **Capture dates.** Each source carries its folder `key` directly. `capture_date` (including CRW parsing) and time zones are not modeled.
 - **Source selection.** The run's source list is whatever files the walk yields. `--only` just shortens that list, so every theorem holds for any selection.
+- **Library-wide duplicates.** The default scope checks each file against one index of the whole destination instead of its own folder. That mode is not modeled; the Rust tests cover it.
 - **Lazy scanning.** Folders are scanned up front. Rust scans on first use, which sees the same files because a folder is only written after it has been scanned.
 - **File system details.** Hidden files, symlinks, non-UTF-8 names, timestamps, permissions, atomic staging, crashes, and concurrent runs.
 - **Naming policy.** `Env.fresh` is any function that returns an untaken name. The `IMG_1.jpg` suffix scheme is one such function.
