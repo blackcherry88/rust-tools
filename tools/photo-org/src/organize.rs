@@ -1,21 +1,21 @@
 //! The `organize` command: copy photos and videos into `yyyy/mm` folders,
 //! skipping any file whose content is already in its destination folder.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use chrono_tz::Tz;
-use walkdir::{DirEntry, WalkDir};
 
 use crate::capture_date::{DEFAULT_TIME_ZONE, DateReader, DateSource};
+use crate::content_index::{Check, ContentIndex, Contents};
 use crate::digest::Digest;
 use crate::file_stamp::FileStamp;
 use crate::file_times;
-use crate::folder_contents::{Check, Contents, FolderContents};
-use crate::media::{MediaSelection, is_hidden};
+use crate::media::MediaSelection;
+use crate::walk::visible_tree;
 
 /// How to run [`organize`].
 #[derive(Clone, Debug)]
@@ -78,8 +78,8 @@ impl Summary {
 /// - The date comes from the file's embedded metadata when possible, otherwise
 ///   from its file-system timestamps.
 /// - A file is skipped when its byte length and SHA-256 match a file in its
-///   date folder. Files are hashed only when their size matches another file's
-///   there; others are hashed while they are copied.
+///   date folder. Files are hashed only when their size matches
+///   another file's there; others are hashed while they are copied.
 /// - Name clashes with different content get a numeric suffix (`IMG_1_1.jpg`);
 ///   existing files in `dest` are never replaced.
 ///
@@ -100,6 +100,7 @@ pub fn organize(
         dates: DateReader::new(options.time_zone),
         options,
         folders: HashMap::new(),
+        claimed: ClaimedPaths::default(),
         reporter: Reporter {
             on_event,
             summary: Summary::default(),
@@ -113,25 +114,17 @@ struct Organizer<'a, F> {
     dest: &'a Path,
     options: Options,
     dates: DateReader,
-    /// Destination folders used so far, so each is scanned once per run.
-    folders: HashMap<PathBuf, FolderContents>,
+    /// One index per destination folder. A folder has been listed exactly
+    /// when it has an entry, so each is listed at most once per run.
+    folders: HashMap<PathBuf, ContentIndex>,
+    claimed: ClaimedPaths,
     reporter: Reporter<F>,
 }
 
 impl<F: FnMut(Event)> Organizer<'_, F> {
     fn copy_tree(&mut self, source: &Path) {
         // Never organize the destination into itself when it lives inside the source.
-        let dest = fs::canonicalize(self.dest).ok();
-        let should_visit = |entry: &DirEntry| {
-            entry.depth() == 0
-                || (!is_hidden(entry.file_name()) && !is_same_dir(entry, dest.as_deref()))
-        };
-
-        for entry in WalkDir::new(source)
-            .sort_by_file_name()
-            .into_iter()
-            .filter_entry(should_visit)
-        {
+        for entry in visible_tree(source, Some(self.dest)) {
             match entry {
                 Ok(entry)
                     if entry.file_type().is_file()
@@ -167,10 +160,11 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             .and_then(|name| name.to_str())
             .context("file name is not valid UTF-8")?;
         let captured = self.dates.read(path)?;
-        let folder = open_folder(&mut self.folders, self.dest.join(captured.folder_name()))?;
+        let folder = self.dest.join(captured.folder_name());
+        let index = open_folder(&mut self.folders, &folder)?;
         let stamp = FileStamp::read(path)?;
 
-        let known_digest = match folder.check(path, stamp)? {
+        let known_digest = match index.check(path, stamp)? {
             Check::Duplicate(existing) => {
                 return Ok(Event::Duplicate {
                     from: path.to_path_buf(),
@@ -180,10 +174,10 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             Check::Unique(digest) => digest,
         };
 
-        let name = candidate_names(original_name)
-            .find(|name| folder.is_name_free(name))
+        let target = candidate_names(original_name)
+            .map(|name| folder.join(name))
+            .find(|target| self.claimed.is_free(target))
             .expect("candidate names are unbounded");
-        let target = folder.dir().join(&name);
 
         let contents = if self.options.dry_run {
             match known_digest {
@@ -191,14 +185,15 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
                 None => Contents::Unhashed(path.to_path_buf()),
             }
         } else {
-            fs::create_dir_all(folder.dir())
-                .with_context(|| format!("creating {}", folder.dir().display()))?;
+            fs::create_dir_all(&folder)
+                .with_context(|| format!("creating {}", folder.display()))?;
             Contents::Hashed(match known_digest {
                 Some(digest) => copy_atomically(path, &target, stamp).map(|()| digest)?,
                 None => copy_and_hash_atomically(path, &target, stamp)?,
             })
         };
-        folder.add(name, stamp.size_bytes(), contents);
+        index.add(target.clone(), stamp.size_bytes(), contents);
+        self.claimed.claim(target.clone());
 
         Ok(Event::Copied {
             from: path.to_path_buf(),
@@ -208,18 +203,35 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
     }
 }
 
-/// Returns the contents of `folder`, scanning it on first use.
-fn open_folder(
-    folders: &mut HashMap<PathBuf, FolderContents>,
-    folder: PathBuf,
-) -> Result<&mut FolderContents> {
-    Ok(match folders.entry(folder) {
+/// Returns the index of `folder`, listing it on first use.
+fn open_folder<'a>(
+    folders: &'a mut HashMap<PathBuf, ContentIndex>,
+    folder: &Path,
+) -> Result<&'a mut ContentIndex> {
+    Ok(match folders.entry(folder.to_path_buf()) {
         Entry::Occupied(entry) => entry.into_mut(),
         Entry::Vacant(entry) => {
-            let contents = FolderContents::scan(entry.key())?;
-            entry.insert(contents)
+            let index = ContentIndex::of_folder(entry.key())?;
+            entry.insert(index)
         }
     })
+}
+
+/// Destination paths given to files in this run, which a dry run never
+/// creates on disk.
+#[derive(Debug, Default)]
+struct ClaimedPaths(HashSet<PathBuf>);
+
+impl ClaimedPaths {
+    /// Whether `path` is unused, both on disk and by this run. The disk check
+    /// also covers hidden files, which are never compared.
+    fn is_free(&self, path: &Path) -> bool {
+        !self.0.contains(path) && !path.exists()
+    }
+
+    fn claim(&mut self, path: PathBuf) {
+        self.0.insert(path);
+    }
 }
 
 /// Forwards events to the caller while keeping the run's totals.
@@ -233,12 +245,6 @@ impl<F: FnMut(Event)> Reporter<F> {
         self.summary.record(&event);
         (self.on_event)(event);
     }
-}
-
-fn is_same_dir(entry: &DirEntry, dir: Option<&Path>) -> bool {
-    dir.is_some_and(|dir| {
-        entry.file_type().is_dir() && fs::canonicalize(entry.path()).is_ok_and(|path| path == dir)
-    })
 }
 
 /// Names to try for a copied file, in order: `IMG.jpg`, `IMG_1.jpg`, `IMG_2.jpg`, …
@@ -628,6 +634,19 @@ mod tests {
 
         assert_eq!(summary.duplicates, 1);
         assert_eq!(fixture.date_folder_files(), ["old-name.jpg"]);
+    }
+
+    #[test]
+    fn paths_are_taken_by_files_on_disk_and_by_claims() {
+        let dir = tempfile::tempdir().unwrap();
+        let hidden = dir.path().join(".hidden.jpg");
+        fs::write(&hidden, "on disk but never compared").unwrap();
+        let mut claimed = ClaimedPaths::default();
+        claimed.claim(dir.path().join("claimed.jpg"));
+
+        assert!(!claimed.is_free(&hidden));
+        assert!(!claimed.is_free(&dir.path().join("claimed.jpg")));
+        assert!(claimed.is_free(&dir.path().join("free.jpg")));
     }
 
     #[test]

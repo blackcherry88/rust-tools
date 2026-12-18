@@ -3,9 +3,10 @@
 
 pub mod capture_date;
 mod ciff;
+mod content_index;
 pub mod digest;
 mod file_stamp;
 pub mod file_times;
-mod folder_contents;
 pub mod media;
 pub mod organize;
+mod walk;

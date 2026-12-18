@@ -1,11 +1,11 @@
-//! What one destination folder already holds, for duplicate checks.
+//! Which contents a destination already holds, for duplicate checks.
 //!
 //! Two files can only have the same content if they have the same size, and a
-//! size costs one `stat` while a hash costs a full read. So a folder is scanned
-//! for sizes only, and a size's files are hashed the first time another file of
-//! that size arrives. When sizes rarely collide, most files are never read.
+//! size costs one `stat` while a hash costs a full read. So an index is built
+//! from sizes only, and a size's files are hashed the first time another file
+//! of that size arrives. When sizes rarely collide, most files are never read.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,44 +16,41 @@ use crate::digest::Digest;
 use crate::file_stamp::FileStamp;
 use crate::media::is_hidden;
 
-/// The files in one folder, grouped by size and hashed only on demand.
-#[derive(Debug)]
-pub struct FolderContents {
-    dir: PathBuf,
+/// A set of files grouped by size and hashed only on demand.
+#[derive(Debug, Default)]
+pub struct ContentIndex {
     by_size: HashMap<u64, SizeGroup>,
-    /// Names added during this run, which a dry run never creates on disk.
-    added_names: HashSet<String>,
 }
 
 /// The files of one size: hashed once a second file of that size was checked.
 #[derive(Debug, Default)]
 struct SizeGroup {
-    /// The first file name seen for each digest.
+    /// The first path seen for each digest.
     hashed: HashMap<Digest, PathBuf>,
-    /// In name order, so the first of several identical files is the one reported.
+    /// In scan order, so the first of several identical files is the one reported.
     unhashed: Vec<KnownFile>,
 }
 
-/// A file of the folder whose contents have not been needed yet.
+/// An indexed file whose contents have not been needed yet.
 #[derive(Debug)]
 struct KnownFile {
-    /// Where the file is, or will be, in the folder.
+    /// Where the file is, or will be, in the destination.
     path: PathBuf,
     /// Where its bytes can be read: the file itself, or its source in a dry run.
     contents_at: PathBuf,
 }
 
-/// The outcome of checking a file against the folder.
+/// The outcome of checking a file against the index.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Check {
-    /// A file already in the folder, at this path, has the same contents.
+    /// An indexed file, at this path, has the same contents.
     Duplicate(PathBuf),
-    /// No file in the folder has the same contents. The digest is known only
-    /// if another file of the same size forced hashing.
+    /// No indexed file has the same contents. The digest is known only if
+    /// another file of the same size forced hashing.
     Unique(Option<Digest>),
 }
 
-/// The contents of a file added to the folder.
+/// The contents of a file added to the index.
 #[derive(Debug)]
 pub enum Contents {
     /// Already hashed, for example while being copied.
@@ -62,35 +59,22 @@ pub enum Contents {
     Unhashed(PathBuf),
 }
 
-impl FolderContents {
-    /// Lists the files directly in `dir` and their sizes, without reading them.
+impl ContentIndex {
+    /// Indexes the files directly in `dir` by size, without reading them.
     ///
     /// A missing folder is empty. Hidden files, symlinks, and subdirectories
     /// are ignored.
-    pub fn scan(dir: &Path) -> Result<Self> {
-        let mut contents = Self {
-            dir: dir.to_path_buf(),
-            by_size: HashMap::new(),
-            added_names: HashSet::new(),
-        };
+    pub fn of_folder(dir: &Path) -> Result<Self> {
+        let mut index = Self::default();
         for (path, size) in visible_files(dir)? {
-            contents.group(size).unhashed.push(KnownFile {
-                contents_at: path.clone(),
-                path,
-            });
+            index.insert_unhashed(path, size);
         }
-        Ok(contents)
+        Ok(index)
     }
 
-    /// The folder these contents describe.
-    #[must_use]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
-    /// Checks whether the file at `path`, last seen as `stamp`, is already here.
+    /// Checks whether the file at `path`, last seen as `stamp`, is indexed.
     ///
-    /// The file is hashed only when the folder holds another file of its size,
+    /// The file is hashed only when the index holds another file of its size,
     /// and those files are hashed too the first time that happens.
     pub fn check(&mut self, path: &Path, stamp: FileStamp) -> Result<Check> {
         let Some(group) = self.by_size.get_mut(&stamp.size_bytes()) else {
@@ -104,17 +88,8 @@ impl FolderContents {
         })
     }
 
-    /// Whether `name` is unused, both on disk and by files added in this run.
-    #[must_use]
-    pub fn is_name_free(&self, name: &str) -> bool {
-        !self.added_names.contains(name) && !self.dir.join(name).exists()
-    }
-
-    /// Records a file added to the folder as `name`, so later files are
-    /// checked against it.
-    pub fn add(&mut self, name: String, size_bytes: u64, contents: Contents) {
-        let path = self.dir.join(&name);
-        self.added_names.insert(name);
+    /// Records a file added at `path`, so later files are checked against it.
+    pub fn add(&mut self, path: PathBuf, size_bytes: u64, contents: Contents) {
         let group = self.group(size_bytes);
         match contents {
             Contents::Hashed(digest) => {
@@ -124,6 +99,13 @@ impl FolderContents {
                 group.unhashed.push(KnownFile { path, contents_at });
             }
         }
+    }
+
+    fn insert_unhashed(&mut self, path: PathBuf, size_bytes: u64) {
+        self.group(size_bytes).unhashed.push(KnownFile {
+            contents_at: path.clone(),
+            path,
+        });
     }
 
     fn group(&mut self, size_bytes: u64) -> &mut SizeGroup {
@@ -175,36 +157,37 @@ fn visible_files(dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
 mod tests {
     use super::*;
 
-    fn write(dir: &Path, name: &str, contents: &str) -> PathBuf {
-        let path = dir.join(name);
+    fn write(dir: &Path, relative: &str, contents: &str) -> PathBuf {
+        let path = dir.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, contents).unwrap();
         path
     }
 
-    fn check(folder: &mut FolderContents, path: &Path) -> Check {
-        folder.check(path, FileStamp::read(path).unwrap()).unwrap()
+    fn check(index: &mut ContentIndex, path: &Path) -> Check {
+        index.check(path, FileStamp::read(path).unwrap()).unwrap()
     }
 
-    fn unhashed_count(folder: &FolderContents, size: u64) -> usize {
-        folder.by_size[&size].unhashed.len()
+    fn unhashed_count(index: &ContentIndex, size: u64) -> usize {
+        index.by_size[&size].unhashed.len()
     }
 
     #[test]
     fn missing_folder_is_empty() {
         let root = tempfile::tempdir().unwrap();
-        let folder = FolderContents::scan(&root.path().join("2024/01")).unwrap();
-        assert!(folder.by_size.is_empty());
+        let index = ContentIndex::of_folder(&root.path().join("2024/01")).unwrap();
+        assert!(index.by_size.is_empty());
     }
 
     #[test]
-    fn ignores_hidden_files_and_subdirectories() {
+    fn folder_index_ignores_hidden_files_and_subdirectories() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), ".sha256.json", "{}");
-        fs::create_dir(dir.path().join("nested")).unwrap();
+        write(dir.path(), "nested/a.jpg", "photo");
 
-        let folder = FolderContents::scan(dir.path()).unwrap();
+        let index = ContentIndex::of_folder(dir.path()).unwrap();
 
-        assert!(folder.by_size.is_empty());
+        assert!(index.by_size.is_empty());
     }
 
     #[test]
@@ -213,10 +196,10 @@ mod tests {
         write(dir.path(), "a.jpg", "existing");
         let source = tempfile::tempdir().unwrap();
         let incoming = write(source.path(), "b.jpg", "new");
-        let mut folder = FolderContents::scan(dir.path()).unwrap();
+        let mut index = ContentIndex::of_folder(dir.path()).unwrap();
 
-        assert_eq!(check(&mut folder, &incoming), Check::Unique(None));
-        assert_eq!(unhashed_count(&folder, 8), 1);
+        assert_eq!(check(&mut index, &incoming), Check::Unique(None));
+        assert_eq!(unhashed_count(&index, 8), 1);
     }
 
     #[test]
@@ -227,15 +210,15 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let duplicate = write(source.path(), "a.jpg", "same");
         let distinct = write(source.path(), "c.jpg", "diff");
-        let mut folder = FolderContents::scan(dir.path()).unwrap();
+        let mut index = ContentIndex::of_folder(dir.path()).unwrap();
 
-        assert_eq!(check(&mut folder, &duplicate), Check::Duplicate(existing));
+        assert_eq!(check(&mut index, &duplicate), Check::Duplicate(existing));
         assert_eq!(
-            check(&mut folder, &distinct),
+            check(&mut index, &distinct),
             Check::Unique(Some(Digest::of_bytes(b"diff")))
         );
-        assert_eq!(unhashed_count(&folder, 4), 0);
-        assert_eq!(unhashed_count(&folder, 6), 1);
+        assert_eq!(unhashed_count(&index, 4), 0);
+        assert_eq!(unhashed_count(&index, 6), 1);
     }
 
     #[test]
@@ -245,9 +228,9 @@ mod tests {
         let first = write(dir.path(), "a.jpg", "same");
         let source = tempfile::tempdir().unwrap();
         let incoming = write(source.path(), "c.jpg", "same");
-        let mut folder = FolderContents::scan(dir.path()).unwrap();
+        let mut index = ContentIndex::of_folder(dir.path()).unwrap();
 
-        assert_eq!(check(&mut folder, &incoming), Check::Duplicate(first));
+        assert_eq!(check(&mut index, &incoming), Check::Duplicate(first));
     }
 
     #[test]
@@ -256,14 +239,12 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let reserved = write(source.path(), "a.jpg", "photo");
         let incoming = write(source.path(), "b.jpg", "photo");
-        let mut folder = FolderContents::scan(dir.path()).unwrap();
+        let mut index = ContentIndex::of_folder(dir.path()).unwrap();
+        let target = dir.path().join("a.jpg");
 
-        folder.add("a.jpg".to_owned(), 5, Contents::Unhashed(reserved));
+        index.add(target.clone(), 5, Contents::Unhashed(reserved));
 
-        assert_eq!(
-            check(&mut folder, &incoming),
-            Check::Duplicate(dir.path().join("a.jpg"))
-        );
+        assert_eq!(check(&mut index, &incoming), Check::Duplicate(target));
     }
 
     #[test]
@@ -271,31 +252,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let source = tempfile::tempdir().unwrap();
         let incoming = write(source.path(), "b.jpg", "photo");
-        let mut folder = FolderContents::scan(dir.path()).unwrap();
+        let mut index = ContentIndex::of_folder(dir.path()).unwrap();
         let missing = source.path().join("missing.jpg");
-        folder.add("a.jpg".to_owned(), 5, Contents::Unhashed(missing));
+        index.add(dir.path().join("a.jpg"), 5, Contents::Unhashed(missing));
 
         assert!(
-            folder
+            index
                 .check(&incoming, FileStamp::read(&incoming).unwrap())
                 .is_err()
         );
-        assert_eq!(unhashed_count(&folder, 5), 1);
-    }
-
-    #[test]
-    fn names_are_taken_by_files_on_disk_and_additions() {
-        let dir = tempfile::tempdir().unwrap();
-        write(dir.path(), ".hidden.jpg", "on disk but never compared");
-        let mut folder = FolderContents::scan(dir.path()).unwrap();
-        folder.add(
-            "added.jpg".to_owned(),
-            1,
-            Contents::Hashed(Digest::of_bytes(b"a")),
-        );
-
-        assert!(!folder.is_name_free(".hidden.jpg"));
-        assert!(!folder.is_name_free("added.jpg"));
-        assert!(folder.is_name_free("free.jpg"));
+        assert_eq!(unhashed_count(&index, 5), 1);
     }
 }
