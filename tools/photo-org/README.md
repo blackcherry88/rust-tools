@@ -50,3 +50,7 @@ Photos: `jpg jpeg png heic heif avif webp gif tif tiff dng cr2 cr3 nef arw raf o
 Videos: `mp4 mov m4v 3gp avi mkv mts m2ts`
 
 Matched by extension, case-insensitively.
+
+## Design
+
+[DESIGN.md](DESIGN.md) explains how `photo-org` is built and why: its goals and invariants, the module map, how duplicate detection works, and the key decisions and their costs. [spec/](spec/README.md) holds a Lean 4 model with machine-checked proofs of the guarantees listed there.
