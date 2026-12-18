@@ -1,0 +1,5 @@
+name = "photo-org-spec"
+defaultTargets = ["PhotoOrgSpec"]
+
+[[lean_lib]]
+name = "PhotoOrgSpec"
