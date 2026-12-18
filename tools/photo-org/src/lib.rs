@@ -1,11 +1,10 @@
-//! Organize photos and videos into `yyyy/mm` folders, using per-folder
-//! SHA-256 signature files to skip content that is already there.
+//! Organize photos and videos into `yyyy/mm` folders, skipping files whose
+//! content is already in their destination folder.
 
 pub mod capture_date;
 pub mod digest;
+mod file_stamp;
 pub mod file_times;
-pub mod folder_index;
+mod folder_contents;
 pub mod media;
 pub mod organize;
-pub mod reindex;
-mod signature;
