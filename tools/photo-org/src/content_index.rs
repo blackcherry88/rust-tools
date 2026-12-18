@@ -15,6 +15,7 @@ use anyhow::{Context, Result};
 use crate::digest::Digest;
 use crate::file_stamp::FileStamp;
 use crate::media::is_hidden;
+use crate::walk::visible_tree;
 
 /// A set of files grouped by size and hashed only on demand.
 #[derive(Debug, Default)]
@@ -70,6 +71,39 @@ impl ContentIndex {
             index.insert_unhashed(path, size);
         }
         Ok(index)
+    }
+
+    /// Indexes every file under `root`, in any subfolder, by size, without
+    /// reading them.
+    ///
+    /// A missing `root` is empty. Hidden files and folders, symlinks, and the
+    /// folder `skip` are ignored. Entries that cannot be listed are passed to
+    /// `on_unreadable` and left out; everything else is still indexed.
+    pub fn of_tree(
+        root: &Path,
+        skip: Option<&Path>,
+        mut on_unreadable: impl FnMut(PathBuf, anyhow::Error),
+    ) -> Self {
+        let mut index = Self::default();
+        for entry in visible_tree(root, skip) {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.depth() == 0 && is_not_found(&error) => break,
+                Err(error) => {
+                    let path = error.path().unwrap_or(root).to_path_buf();
+                    on_unreadable(path, error.into());
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            match entry.metadata() {
+                Ok(metadata) => index.insert_unhashed(entry.into_path(), metadata.len()),
+                Err(error) => on_unreadable(entry.into_path(), error.into()),
+            }
+        }
+        index
     }
 
     /// Checks whether the file at `path`, last seen as `stamp`, is indexed.
@@ -128,6 +162,12 @@ impl SizeGroup {
     }
 }
 
+fn is_not_found(error: &walkdir::Error) -> bool {
+    error
+        .io_error()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
 /// The regular, visible files directly inside `dir` and their sizes, by name.
 fn visible_files(dir: &Path) -> Result<Vec<(PathBuf, u64)>> {
     let entries = match fs::read_dir(dir) {
@@ -172,6 +212,12 @@ mod tests {
         index.by_size[&size].unhashed.len()
     }
 
+    fn tree(root: &Path, skip: Option<&Path>) -> ContentIndex {
+        ContentIndex::of_tree(root, skip, |path, error| {
+            panic!("unexpected error at {}: {error:#}", path.display())
+        })
+    }
+
     #[test]
     fn missing_folder_is_empty() {
         let root = tempfile::tempdir().unwrap();
@@ -187,6 +233,37 @@ mod tests {
 
         let index = ContentIndex::of_folder(dir.path()).unwrap();
 
+        assert!(index.by_size.is_empty());
+    }
+
+    #[test]
+    fn tree_index_finds_duplicates_in_any_subfolder() {
+        let root = tempfile::tempdir().unwrap();
+        let existing = write(root.path(), "2019/05/a.jpg", "same");
+        write(root.path(), "2024/07/b.jpg", "diff");
+        let source = tempfile::tempdir().unwrap();
+        let incoming = write(source.path(), "c.jpg", "same");
+        let mut index = tree(root.path(), None);
+
+        assert_eq!(check(&mut index, &incoming), Check::Duplicate(existing));
+    }
+
+    #[test]
+    fn tree_index_ignores_hidden_entries_and_the_skipped_folder() {
+        let root = tempfile::tempdir().unwrap();
+        write(root.path(), ".Trash/a.jpg", "photo");
+        write(root.path(), "2024/07/.b.jpg", "photo");
+        write(root.path(), "inbox/c.jpg", "photo");
+
+        let index = tree(root.path(), Some(&root.path().join("inbox")));
+
+        assert!(index.by_size.is_empty());
+    }
+
+    #[test]
+    fn missing_tree_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let index = tree(&root.path().join("missing"), None);
         assert!(index.by_size.is_empty());
     }
 

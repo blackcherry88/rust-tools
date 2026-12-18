@@ -1,5 +1,5 @@
 //! The `organize` command: copy photos and videos into `yyyy/mm` folders,
-//! skipping any file whose content is already in its destination folder.
+//! skipping any file whose content is already in the destination.
 
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
@@ -25,8 +25,10 @@ pub struct Options {
     /// The time zone that decides which `yyyy/mm` folder a file belongs in.
     pub time_zone: Tz,
     /// Which source files to copy. Duplicate checks still compare against
-    /// every file in the destination folder, whatever its type.
+    /// every destination file in scope, whatever its type.
     pub selection: MediaSelection,
+    /// Where to look for an existing copy of each file.
+    pub duplicate_scope: DuplicateScope,
 }
 
 impl Default for Options {
@@ -35,8 +37,21 @@ impl Default for Options {
             dry_run: false,
             time_zone: DEFAULT_TIME_ZONE,
             selection: MediaSelection::All,
+            duplicate_scope: DuplicateScope::Library,
         }
     }
+}
+
+/// Which destination files a source file is compared against.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DuplicateScope {
+    /// Every visible file anywhere under the destination, listed once before
+    /// the first copy.
+    #[default]
+    Library,
+    /// Only the files in the source file's own `yyyy/mm` folder, each folder
+    /// listed the first time a file targets it.
+    DateFolder,
 }
 
 /// Something that happened while organizing, reported as it happens.
@@ -77,8 +92,8 @@ impl Summary {
 ///
 /// - The date comes from the file's embedded metadata when possible, otherwise
 ///   from its file-system timestamps.
-/// - A file is skipped when its byte length and SHA-256 match a file in its
-///   date folder. Files are hashed only when their size matches
+/// - A file is skipped when its byte length and SHA-256 match a file in
+///   `options.duplicate_scope`. Files are hashed only when their size matches
 ///   another file's there; others are hashed while they are copied.
 /// - Name clashes with different content get a numeric suffix (`IMG_1_1.jpg`);
 ///   existing files in `dest` are never replaced.
@@ -95,16 +110,18 @@ pub fn organize(
         fs::create_dir_all(dest).with_context(|| format!("creating {}", dest.display()))?;
     }
 
+    let mut reporter = Reporter {
+        on_event,
+        summary: Summary::default(),
+    };
+    let index = DestinationIndex::new(options.duplicate_scope, source, dest, &mut reporter);
     let mut organizer = Organizer {
         dest,
         dates: DateReader::new(options.time_zone),
         options,
-        folders: HashMap::new(),
+        index,
         claimed: ClaimedPaths::default(),
-        reporter: Reporter {
-            on_event,
-            summary: Summary::default(),
-        },
+        reporter,
     };
     organizer.copy_tree(source);
     Ok(organizer.reporter.summary)
@@ -114,9 +131,7 @@ struct Organizer<'a, F> {
     dest: &'a Path,
     options: Options,
     dates: DateReader,
-    /// One index per destination folder. A folder has been listed exactly
-    /// when it has an entry, so each is listed at most once per run.
-    folders: HashMap<PathBuf, ContentIndex>,
+    index: DestinationIndex,
     claimed: ClaimedPaths,
     reporter: Reporter<F>,
 }
@@ -161,7 +176,7 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             .context("file name is not valid UTF-8")?;
         let captured = self.dates.read(path)?;
         let folder = self.dest.join(captured.folder_name());
-        let index = open_folder(&mut self.folders, &folder)?;
+        let index = self.index.for_folder(&folder)?;
         let stamp = FileStamp::read(path)?;
 
         let known_digest = match index.check(path, stamp)? {
@@ -203,18 +218,49 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
     }
 }
 
-/// Returns the index of `folder`, listing it on first use.
-fn open_folder<'a>(
-    folders: &'a mut HashMap<PathBuf, ContentIndex>,
-    folder: &Path,
-) -> Result<&'a mut ContentIndex> {
-    Ok(match folders.entry(folder.to_path_buf()) {
-        Entry::Occupied(entry) => entry.into_mut(),
-        Entry::Vacant(entry) => {
-            let index = ContentIndex::of_folder(entry.key())?;
-            entry.insert(index)
+/// What the destination already holds, in the run's [`DuplicateScope`].
+enum DestinationIndex {
+    /// The whole library, listed before the first copy.
+    Library(ContentIndex),
+    /// One index per date folder. A folder has been listed exactly when it
+    /// has an entry, so each is listed at most once per run.
+    PerFolder(HashMap<PathBuf, ContentIndex>),
+}
+
+impl DestinationIndex {
+    /// Prepares the index for `scope`. Library entries that cannot be listed
+    /// are reported as failures and left out.
+    fn new<F: FnMut(Event)>(
+        scope: DuplicateScope,
+        source: &Path,
+        dest: &Path,
+        reporter: &mut Reporter<F>,
+    ) -> Self {
+        match scope {
+            // The source is skipped when it lives inside the destination, or
+            // every source file would be its own duplicate.
+            DuplicateScope::Library => {
+                Self::Library(ContentIndex::of_tree(dest, Some(source), |path, error| {
+                    reporter.emit(Event::Failed { path, error });
+                }))
+            }
+            DuplicateScope::DateFolder => Self::PerFolder(HashMap::new()),
         }
-    })
+    }
+
+    /// The index that files headed for `folder` are checked against.
+    fn for_folder(&mut self, folder: &Path) -> Result<&mut ContentIndex> {
+        match self {
+            Self::Library(index) => Ok(index),
+            Self::PerFolder(folders) => Ok(match folders.entry(folder.to_path_buf()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let index = ContentIndex::of_folder(entry.key())?;
+                    entry.insert(index)
+                }
+            }),
+        }
+    }
 }
 
 /// Destination paths given to files in this run, which a dry run never
@@ -634,6 +680,106 @@ mod tests {
 
         assert_eq!(summary.duplicates, 1);
         assert_eq!(fixture.date_folder_files(), ["old-name.jpg"]);
+    }
+
+    fn date_folder_scope() -> Options {
+        Options {
+            duplicate_scope: DuplicateScope::DateFolder,
+            ..Options::default()
+        }
+    }
+
+    /// Puts `contents` at `relative` under the destination, as an earlier import would.
+    fn add_to_library(fixture: &Fixture, relative: &str, contents: &str) -> PathBuf {
+        let path = fixture.dest.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn skips_a_file_already_in_another_folder_of_the_library() {
+        let fixture = Fixture::new();
+        let existing = add_to_library(&fixture, "2001/01/old.jpg", "photo");
+        fixture.add_source("new.jpg", "photo");
+
+        let mut duplicates = Vec::new();
+        let summary = organize(
+            &fixture.source,
+            &fixture.dest,
+            Options::default(),
+            |event| {
+                if let Event::Duplicate { existing, .. } = event {
+                    duplicates.push(existing);
+                }
+            },
+        )
+        .unwrap();
+
+        assert_eq!(summary.copied, 0);
+        assert_eq!(duplicates, [existing]);
+        assert!(!fixture.date_folder().exists());
+    }
+
+    #[test]
+    fn date_folder_scope_copies_a_file_found_only_in_another_folder() {
+        let fixture = Fixture::new();
+        add_to_library(&fixture, "2001/01/old.jpg", "photo");
+        fixture.add_source("new.jpg", "photo");
+
+        let summary = fixture.run(date_folder_scope());
+
+        assert_eq!(summary.copied, 1);
+        assert_eq!(fixture.date_folder_files(), ["new.jpg"]);
+    }
+
+    #[test]
+    fn library_scope_ignores_hidden_folders_in_the_destination() {
+        let fixture = Fixture::new();
+        add_to_library(&fixture, ".Trash/old.jpg", "photo");
+        fixture.add_source("new.jpg", "photo");
+
+        let summary = fixture.run(Options::default());
+
+        assert_eq!(summary.copied, 1);
+    }
+
+    #[test]
+    fn copies_content_with_two_dates_once_per_scope() {
+        let fixture = Fixture::new();
+        for (name, seconds) in [("a.jpg", 1_600_000_000), ("b.jpg", 1_500_000_000)] {
+            fixture.add_source(name, "same bytes");
+            let modified = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds);
+            let times = FileTimes::new().set_modified(modified);
+            file_times::set_times(&fixture.source.join(name), times).unwrap();
+        }
+
+        for dry_run in [true, false] {
+            let library = Options {
+                dry_run,
+                ..Options::default()
+            };
+            assert_eq!(fixture.run(library).copied, 1, "library, dry run {dry_run}");
+        }
+        assert!(fixture.dest.join("2020/09/a.jpg").exists());
+
+        let summary = fixture.run(date_folder_scope());
+        assert_eq!(summary.copied, 1);
+        assert_eq!(summary.duplicates, 1);
+        assert!(fixture.dest.join("2017/07/b.jpg").exists());
+    }
+
+    #[test]
+    fn library_scope_does_not_count_a_source_inside_the_destination() {
+        let fixture = Fixture::new();
+        let inbox = fixture.dest.join("inbox");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::write(inbox.join("a.jpg"), "a").unwrap();
+
+        let summary = organize(&inbox, &fixture.dest, Options::default(), |_| {}).unwrap();
+
+        assert_eq!(summary.copied, 1);
+        assert_eq!(fixture.date_folder_files(), ["a.jpg"]);
     }
 
     #[test]

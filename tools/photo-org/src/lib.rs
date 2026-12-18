@@ -1,5 +1,5 @@
 //! Organize photos and videos into `yyyy/mm` folders, skipping files whose
-//! content is already in their destination folder.
+//! content is already in the destination library.
 
 pub mod capture_date;
 mod ciff;

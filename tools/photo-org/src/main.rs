@@ -5,7 +5,7 @@ use chrono_tz::Tz;
 use clap::{Parser, Subcommand};
 use photo_org::capture_date::DEFAULT_TIME_ZONE;
 use photo_org::media::{MediaExtension, MediaSelection};
-use photo_org::organize::{self, organize};
+use photo_org::organize::{self, DuplicateScope, organize};
 
 /// Organize photos and videos into yyyy/mm folders, skipping duplicates by content.
 #[derive(Debug, Parser)]
@@ -19,7 +19,7 @@ struct Cli {
 enum Command {
     /// Copy photos and videos from SOURCE (recursively) into DEST/yyyy/mm/.
     ///
-    /// Files whose content already exists in their date folder are skipped.
+    /// Files whose content already exists anywhere in DEST are skipped.
     /// Existing media files in DEST are preserved.
     Organize {
         source: PathBuf,
@@ -36,9 +36,16 @@ enum Command {
         /// Copy only files with these extensions, for example: --only jpg,jpeg,gif
         ///
         /// Matching is exact and case-insensitive, so jpg does not include jpeg.
-        /// Duplicates are still checked against every file in the date folder.
+        /// Duplicates are still checked against every file, whatever its type.
         #[arg(long, value_name = "EXT", value_delimiter = ',')]
         only: Vec<MediaExtension>,
+        /// Look for duplicates only in each file's own yyyy/mm folder.
+        ///
+        /// By default every file anywhere in DEST is compared. With --local,
+        /// only the target folders are listed, which is faster on a large
+        /// library, but a photo already filed under another month is copied again.
+        #[arg(long)]
+        local: bool,
     },
 }
 
@@ -50,6 +57,7 @@ fn main() -> Result<()> {
             dry_run,
             timezone,
             only,
+            local,
         } => run_organize(
             &source,
             &dest,
@@ -57,6 +65,11 @@ fn main() -> Result<()> {
                 dry_run,
                 time_zone: timezone,
                 selection: MediaSelection::only(only),
+                duplicate_scope: if local {
+                    DuplicateScope::DateFolder
+                } else {
+                    DuplicateScope::Library
+                },
             },
         ),
     }
