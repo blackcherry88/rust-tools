@@ -35,7 +35,7 @@ main.rs          CLI: parse args, print events, set exit code
 ├── file_stamp      Size + mtime, to detect a file changing mid-hash or mid-copy
 ├── digest          Digest newtype; streaming hash, optionally while copying
 ├── file_times      Carry mtime (and creation time on macOS/Windows) to the copy
-└── media           Extension allowlist, hidden-name check
+└── media           MediaExtension allowlist, MediaSelection (--only), hidden-name check
 ```
 
 `organize` reports progress through an `Event` callback rather than printing, so the library stays free of output formatting and is testable. `main.rs` turns events into output lines and exits non-zero if any file failed.
@@ -48,7 +48,7 @@ main.rs          CLI: parse args, print events, set exit code
 // organize.rs — one per run
 struct Organizer<'a, F> {
     dest: &'a Path,
-    options: Options,                             // { dry_run, time_zone: Tz }
+    options: Options,                             // { dry_run, time_zone: Tz, selection }
     dates: DateReader,                            // reuses one EXIF parser buffer
     folders: HashMap<PathBuf, FolderContents>,    // each month folder scanned once
     reporter: Reporter<F>,                        // forwards Events, keeps Summary
@@ -113,6 +113,8 @@ pub enum Contents {                     // FolderContents::add argument
 | `DateSource` | `Embedded \| FileCreated \| FileModified` | Which timestamp was used; shown in every output line |
 | `Event` | `Copied \| Duplicate \| Failed` | One per source file (or walk error), sent to the caller |
 | `Summary` | `{ copied, duplicates, failed }` | Run totals; `failed > 0` sets a non-zero exit code |
+| `MediaExtension` | `&'static str` from the allowlist | A supported extension. It can only be built by looking it up in the allowlist, so an unsupported one cannot exist |
+| `MediaSelection` | `All \| Only(BTreeSet<MediaExtension>)` | Which source files a run copies (`--only`); `only([])` is `All` |
 
 ## Duplicate detection
 
@@ -132,7 +134,7 @@ A dry run must report duplicates and name clashes inside the batch without copyi
 
 ## `organize` flow
 
-For each media file under the source (sorted, skipping hidden entries and the destination itself if it is inside the source):
+For each media file under the source that `Options::selection` selects (sorted, skipping hidden entries and the destination itself if it is inside the source):
 
 1. **Date.** `DateReader` tries EXIF `DateTimeOriginal`/`CreateDate` or the video `CreateDate`, then file creation time, then mtime. Times with an offset or in UTC are converted to the configured zone. Naive EXIF times are the camera's clock reading and are used as is. The 1904 and 1970 epoch placeholders count as missing.
 2. **Folder.** Look up the target folder's `FolderContents`, scanning the folder on first use.
@@ -149,6 +151,8 @@ For each media file under the source (sorted, skipping hidden entries and the de
 | Deduplicate within the target month only | Each decision touches one folder, so cost scales with the import, not the library | The same photo with two different dates lands twice |
 | Copy, never move | The source stays an untouched backup until the user deletes it | Needs twice the disk space during import |
 | Fixed default zone (`America/Los_Angeles`) | Results are reproducible; the user picks it once per library | A user in another zone must pass `--timezone` every run |
+| `--only` filters the source, not the duplicate check | The same bytes can sit under different extensions (`.jpg`/`.jpeg`, `.heic`/`.heif`, `.mov`/`.mp4`), so a selected file is still compared against every file in its folder. Cross-type size collisions are rare, so this costs almost nothing | None in practice |
+| Exact extension matching for `--only` | `jpg` selecting `jpeg` too would be a hidden rule that users would have to learn | Users list each spelling they want |
 | Single-threaded | The work is bound by disk I/O; output order is simple and deterministic | Hashing does not use multiple cores on fast SSDs |
 
 An earlier version kept a `.sha256.json` per folder, keyed by filename and reused when size and mtime matched. It was removed because the cache only paid off on re-imports. Meanwhile, it made the first run over an existing library hash every file in each folder it touched, and it missed edits that kept size and mtime. Old index files are hidden and therefore ignored.
@@ -162,7 +166,7 @@ An earlier version kept a `.sha256.json` per folder, keyed by filename and reuse
 
 ## Testing
 
-Pure logic (date selection, placeholder filtering, candidate names) and `FolderContents` (lazy hashing, first-name ordering, failed reads, name reservation) have unit tests in their modules. Filesystem behavior (dedup, suffixing, dry-run parity, ignoring old index files, timestamp carry-over, refusing changed sources) is tested against `tempfile` directories. No test touches real user data.
+Pure logic (date selection, placeholder filtering, candidate names, extension parsing and selection) and `FolderContents` (lazy hashing, first-name ordering, failed reads, name reservation) have unit tests in their modules. Filesystem behavior (dedup, suffixing, dry-run parity, `--only` filtering, ignoring old index files, timestamp carry-over, refusing changed sources) is tested against `tempfile` directories. No test touches real user data.
 
 ## Formal specification
 

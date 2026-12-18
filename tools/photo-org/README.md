@@ -26,11 +26,14 @@ cargo install --path tools/photo-org
 photo-org organize ~/Downloads/phone ~/Photos --dry-run   # preview, change nothing
 photo-org organize ~/Downloads/phone ~/Photos             # copy
 photo-org organize ~/trip ~/Photos --timezone Asia/Tokyo  # folder dates in another zone
+photo-org organize ~/old ~/Photos --only jpg,jpeg,gif     # copy only these file types
 ```
 
 `organize` searches the source recursively and skips hidden files and folders. It exits with an error if any file failed; the other files are still copied.
 
 ## How it works
+
+**Choosing file types.** `--only` takes a comma-separated list of extensions and copies only files with those extensions. Matching ignores case and a leading dot, but is otherwise exact: `--only jpg` skips `.jpeg` files, so list both if you want both. Each extension must be a supported one (see below), so a typo stops the run before it starts. Skipped types are not counted in the summary. `--only` decides only which files are copied: duplicates are still checked against every file in the target folder, whatever its type.
 
 **Folder date.** Read from the file's metadata (EXIF `DateTimeOriginal`, or the video's creation time). If there is none, the file's creation time is used, then its modified time. Each output line says which source was used.
 

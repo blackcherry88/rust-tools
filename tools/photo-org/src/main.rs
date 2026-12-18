@@ -4,6 +4,7 @@ use anyhow::{Result, bail};
 use chrono_tz::Tz;
 use clap::{Parser, Subcommand};
 use photo_org::capture_date::DEFAULT_TIME_ZONE;
+use photo_org::media::{MediaExtension, MediaSelection};
 use photo_org::organize::{self, organize};
 
 /// Organize photos and videos into yyyy/mm folders, skipping duplicates by content.
@@ -32,6 +33,12 @@ enum Command {
         /// the tool, so files from the same moment always land in the same folder.
         #[arg(long, value_name = "ZONE", default_value_t = DEFAULT_TIME_ZONE, value_parser = parse_time_zone)]
         timezone: Tz,
+        /// Copy only files with these extensions, for example: --only jpg,jpeg,gif
+        ///
+        /// Matching is exact and case-insensitive, so jpg does not include jpeg.
+        /// Duplicates are still checked against every file in the date folder.
+        #[arg(long, value_name = "EXT", value_delimiter = ',')]
+        only: Vec<MediaExtension>,
     },
 }
 
@@ -42,18 +49,21 @@ fn main() -> Result<()> {
             dest,
             dry_run,
             timezone,
+            only,
         } => run_organize(
             &source,
             &dest,
             organize::Options {
                 dry_run,
                 time_zone: timezone,
+                selection: MediaSelection::only(only),
             },
         ),
     }
 }
 
 fn run_organize(source: &Path, dest: &Path, options: organize::Options) -> Result<()> {
+    let time_zone = options.time_zone;
     let copied_verb = if options.dry_run {
         "would copy"
     } else {
@@ -83,7 +93,7 @@ fn run_organize(source: &Path, dest: &Path, options: organize::Options) -> Resul
 
     println!(
         "\n{} {copied_verb}, {} duplicates skipped, {} failed (dates in {})",
-        summary.copied, summary.duplicates, summary.failed, options.time_zone
+        summary.copied, summary.duplicates, summary.failed, time_zone
     );
     fail_if_any(summary.failed)
 }

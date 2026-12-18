@@ -15,15 +15,18 @@ use crate::digest::Digest;
 use crate::file_stamp::FileStamp;
 use crate::file_times;
 use crate::folder_contents::{Check, Contents, FolderContents};
-use crate::media::{is_hidden, is_media};
+use crate::media::{MediaSelection, is_hidden};
 
 /// How to run [`organize`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Options {
     /// Report what would happen without creating or copying anything.
     pub dry_run: bool,
     /// The time zone that decides which `yyyy/mm` folder a file belongs in.
     pub time_zone: Tz,
+    /// Which source files to copy. Duplicate checks still compare against
+    /// every file in the destination folder, whatever its type.
+    pub selection: MediaSelection,
 }
 
 impl Default for Options {
@@ -31,6 +34,7 @@ impl Default for Options {
         Self {
             dry_run: false,
             time_zone: DEFAULT_TIME_ZONE,
+            selection: MediaSelection::All,
         }
     }
 }
@@ -68,7 +72,8 @@ impl Summary {
     }
 }
 
-/// Copies every photo and video under `source` into `dest/yyyy/mm/`.
+/// Copies every photo and video under `source` that `options.selection`
+/// selects into `dest/yyyy/mm/`.
 ///
 /// - The date comes from the file's embedded metadata when possible, otherwise
 ///   from its file-system timestamps.
@@ -92,8 +97,8 @@ pub fn organize(
 
     let mut organizer = Organizer {
         dest,
-        options,
         dates: DateReader::new(options.time_zone),
+        options,
         folders: HashMap::new(),
         reporter: Reporter {
             on_event,
@@ -128,7 +133,10 @@ impl<F: FnMut(Event)> Organizer<'_, F> {
             .filter_entry(should_visit)
         {
             match entry {
-                Ok(entry) if entry.file_type().is_file() && is_media(entry.path()) => {
+                Ok(entry)
+                    if entry.file_type().is_file()
+                        && self.options.selection.selects(entry.path()) =>
+                {
                     self.copy_file(entry.path());
                 }
                 Ok(_) => {}
@@ -573,6 +581,41 @@ mod tests {
         }
         assert_eq!(fs::read(dir.join("a_1.jpg")).unwrap(), b"diff");
         assert_eq!(fs::read(dir.join("a_2.jpg")).unwrap(), b"");
+    }
+
+    #[test]
+    fn copies_only_selected_extensions() {
+        let fixture = Fixture::new();
+        for name in ["a.jpg", "b.GIF", "c.jpeg", "d.png", "e.mov"] {
+            fixture.add_source(name, name);
+        }
+
+        let selection = MediaSelection::only(["jpg".parse().unwrap(), "gif".parse().unwrap()]);
+        let summary = fixture.run(Options {
+            selection,
+            ..Options::default()
+        });
+
+        assert_eq!(summary.copied, 2);
+        assert_eq!(fixture.date_folder_files(), ["a.jpg", "b.GIF"]);
+    }
+
+    #[test]
+    fn selected_files_are_still_checked_against_every_destination_file() {
+        let fixture = Fixture::new();
+        let dir = fixture.date_folder();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("renamed.jpeg"), "same bytes").unwrap();
+        fixture.add_source("photo.jpg", "same bytes");
+
+        let selection = MediaSelection::only(["jpg".parse().unwrap()]);
+        let summary = fixture.run(Options {
+            selection,
+            ..Options::default()
+        });
+
+        assert_eq!(summary.duplicates, 1);
+        assert_eq!(fixture.date_folder_files(), ["renamed.jpeg"]);
     }
 
     #[test]

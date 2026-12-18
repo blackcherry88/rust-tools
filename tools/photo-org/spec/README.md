@@ -74,6 +74,7 @@ The model checks the algorithm, not the I/O. These parts are abstracted away and
 
 - **Errors.** Unreadable files, sources that change mid-copy (`FileStamp`), and `Event::Failed` are not modeled; the model covers runs in which every file succeeds. In Rust, a failure leaves a folder's `norm` unchanged, because `hash_all` is all-or-nothing.
 - **Capture dates.** Each source carries its folder `key` directly. `capture_date` and time zones are not modeled.
+- **Source selection.** The run's source list is whatever files the walk yields. `--only` just shortens that list, so every theorem holds for any selection.
 - **Lazy scanning.** Folders are scanned up front. Rust scans on first use, which sees the same files because a folder is only written after it has been scanned.
 - **File system details.** Hidden files, symlinks, non-UTF-8 names, timestamps, permissions, atomic staging, crashes, and concurrent runs.
 - **Naming policy.** `Env.fresh` is any function that returns an untaken name. The `IMG_1.jpg` suffix scheme is one such function.
