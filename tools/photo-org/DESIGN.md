@@ -31,7 +31,8 @@ main.rs          CLI: parse args, print events, set exit code
 ├── organize        The command: walk source, decide, copy
 │
 ├── folder_contents One destination folder: sizes up front, hashes on demand
-├── capture_date    CaptureDate + DateSource; EXIF/video date, then file times
+├── capture_date    CaptureDate + DateSource; EXIF/CRW/video date, then file times
+│   └── ciff        Capture time from Canon CRW files, which EXIF readers cannot parse
 ├── file_stamp      Size + mtime, to detect a file changing mid-hash or mid-copy
 ├── digest          Digest newtype; streaming hash, optionally while copying
 ├── file_times      Carry mtime (and creation time on macOS/Windows) to the copy
@@ -136,7 +137,7 @@ A dry run must report duplicates and name clashes inside the batch without copyi
 
 For each media file under the source that `Options::selection` selects (sorted, skipping hidden entries and the destination itself if it is inside the source):
 
-1. **Date.** `DateReader` tries EXIF `DateTimeOriginal`/`CreateDate` or the video `CreateDate`, then file creation time, then mtime. Times with an offset or in UTC are converted to the configured zone. Naive EXIF times are the camera's clock reading and are used as is. The 1904 and 1970 epoch placeholders count as missing.
+1. **Date.** `DateReader` tries EXIF `DateTimeOriginal`/`CreateDate`, the CIFF capture time for `.crw` files, or the video `CreateDate`. If none is found, it uses the file creation time, then mtime. Times with an offset or in UTC are converted to the configured zone. Naive EXIF times are the camera's clock reading and are used as is. The 1904 and 1970 epoch placeholders count as missing.
 2. **Folder.** Look up the target folder's `FolderContents`, scanning the folder on first use.
 3. **Check.** As described above.
 4. **Name.** The first free name among `IMG.jpg`, `IMG_1.jpg`, …
@@ -153,9 +154,14 @@ For each media file under the source that `Options::selection` selects (sorted, 
 | Fixed default zone (`America/Los_Angeles`) | Results are reproducible; the user picks it once per library | A user in another zone must pass `--timezone` every run |
 | `--only` filters the source, not the duplicate check | The same bytes can sit under different extensions (`.jpg`/`.jpeg`, `.heic`/`.heif`, `.mov`/`.mp4`), so a selected file is still compared against every file in its folder. Cross-type size collisions are rare, so this costs almost nothing | None in practice |
 | Exact extension matching for `--only` | `jpg` selecting `jpeg` too would be a hidden rule that users would have to learn | Users list each spelling they want |
+| A small CIFF reader instead of a RAW crate | `nom-exif` cannot read CRW, and the crates that can (such as `rawler`) decode whole images and pull in large dependency trees. Only the capture-time record is needed, and the format is fixed: Canon stopped using it in 2004 | About 200 lines to maintain. Every offset is bounds-checked and nesting depth is capped. A malformed file falls back to file times |
 | Single-threaded | The work is bound by disk I/O; output order is simple and deterministic | Hashing does not use multiple cores on fast SSDs |
 
 An earlier version kept a `.sha256.json` per folder, keyed by filename and reused when size and mtime matched. It was removed because the cache only paid off on re-imports. Meanwhile, it made the first run over an existing library hash every file in each folder it touched, and it missed edits that kept size and mtime. Old index files are hidden and therefore ignored.
+
+## Canon CRW dates
+
+CRW files use CIFF, not TIFF. The file starts with a 26-byte header (byte order `II`/`MM`, header length, `HEAPCCDR` signature). A *heap* follows and runs to the end of the file. A heap's last four bytes give the offset of its record table: a `u16` count, then 10-byte records (`u16` type, `u32` length, `u32` offset). Records with data type `0x2800` or `0x3000` are nested heaps. `ciff::captured_time` walks the tables depth-first until it finds record `0x180e`. Real cameras put that record in the `ImageProps` heap. Its first `u32` is the camera clock as seconds since 1970, either stored in the heap or inline in the record (storage bits `0x4000`). It records no zone, so, like a naive EXIF time, it is used as is. A zero value counts as missing. Only the record tables are read, never the image data.
 
 ## Failure handling
 
@@ -166,7 +172,7 @@ An earlier version kept a `.sha256.json` per folder, keyed by filename and reuse
 
 ## Testing
 
-Pure logic (date selection, placeholder filtering, candidate names, extension parsing and selection) and `FolderContents` (lazy hashing, first-name ordering, failed reads, name reservation) have unit tests in their modules. Filesystem behavior (dedup, suffixing, dry-run parity, `--only` filtering, ignoring old index files, timestamp carry-over, refusing changed sources) is tested against `tempfile` directories. No test touches real user data.
+Pure logic (date selection, placeholder filtering, candidate names, extension parsing and selection, CIFF parsing of synthetic files, including malformed ones) and `FolderContents` (lazy hashing, first-name ordering, failed reads, name reservation) have unit tests in their modules. Filesystem behavior (dedup, suffixing, dry-run parity, `--only` filtering, CRW dating, ignoring old index files, timestamp carry-over, refusing changed sources) is tested against `tempfile` directories. No test touches real user data.
 
 ## Formal specification
 

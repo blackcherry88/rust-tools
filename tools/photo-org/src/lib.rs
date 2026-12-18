@@ -2,6 +2,7 @@
 //! content is already in their destination folder.
 
 pub mod capture_date;
+mod ciff;
 pub mod digest;
 mod file_stamp;
 pub mod file_times;

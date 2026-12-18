@@ -9,7 +9,8 @@
 //! the last-resort fallback for files with no embedded date.
 
 use std::fmt;
-use std::fs;
+use std::fs::{self, File};
+use std::io::BufReader;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -19,6 +20,9 @@ use chrono_tz::Tz;
 use nom_exif::{
     EntryValue, Exif, ExifDateTime, ExifTag, MediaKind, MediaParser, MediaSource, TrackInfoTag,
 };
+
+use crate::ciff;
+use crate::media::MediaExtension;
 
 /// The time zone folder dates are computed in unless the user picks another.
 pub const DEFAULT_TIME_ZONE: Tz = chrono_tz::America::Los_Angeles;
@@ -41,7 +45,7 @@ impl CaptureDate {
 /// Where a [`CaptureDate`] was read from, from most to least trustworthy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateSource {
-    /// EXIF or video container metadata embedded in the file.
+    /// EXIF, CIFF (Canon CRW) or video container metadata embedded in the file.
     Embedded,
     /// The file system's creation (birth) time.
     FileCreated,
@@ -94,9 +98,19 @@ impl DateReader {
     /// Unreadable or unsupported files simply have no embedded date; the caller
     /// falls back to file-system times.
     fn embedded_date(&mut self, path: &Path) -> Option<NaiveDate> {
+        let time = if MediaExtension::of(path) == Some(MediaExtension::CANON_CRW) {
+            canon_crw_time(path)
+        } else {
+            self.exif_or_track_time(path)
+        }?;
+        Some(time.date())
+    }
+
+    /// The capture time in a file's EXIF data, or in its video container.
+    fn exif_or_track_time(&mut self, path: &Path) -> Option<NaiveDateTime> {
         let zone = self.time_zone;
         let source = MediaSource::open(path).ok()?;
-        let timestamp = match source.kind() {
+        match source.kind() {
             MediaKind::Image => {
                 let exif: Exif = self.parser.parse_exif(source).ok()?.into();
                 [ExifTag::DateTimeOriginal, ExifTag::CreateDate]
@@ -109,9 +123,18 @@ impl DateReader {
                     .get(TrackInfoTag::CreateDate)
                     .and_then(|value| wall_clock(value, zone))
             }
-        }?;
-        Some(timestamp.date())
+        }
     }
+}
+
+/// The capture time in a Canon CRW file's CIFF metadata, which EXIF readers cannot parse.
+///
+/// Like a naive EXIF time, it is the camera's clock reading and is used as is.
+fn canon_crw_time(path: &Path) -> Option<NaiveDateTime> {
+    let file = BufReader::new(File::open(path).ok()?);
+    ciff::captured_time(file)
+        .ok()?
+        .filter(|time| !is_placeholder(*time))
 }
 
 /// The wall-clock time a metadata timestamp corresponds to in `zone`.
@@ -266,6 +289,35 @@ mod tests {
             date_in(time, Europe::London),
             NaiveDate::from_ymd_opt(2024, 7, 3).unwrap()
         );
+    }
+
+    #[test]
+    fn reads_the_capture_date_of_a_canon_crw_file() {
+        const MAY_10_2003_NOON: u32 = 1_052_568_000;
+        let file = tempfile::Builder::new().suffix(".CRW").tempfile().unwrap();
+        std::fs::write(
+            file.path(),
+            crate::ciff::test_files::crw_captured_at(MAY_10_2003_NOON),
+        )
+        .unwrap();
+
+        // The camera clock has no zone, so the zone must not shift the day.
+        let date = DateReader::new(Asia::Tokyo).read(file.path()).unwrap();
+
+        assert_eq!(date.source, DateSource::Embedded);
+        assert_eq!(date.date, NaiveDate::from_ymd_opt(2003, 5, 10).unwrap());
+    }
+
+    #[test]
+    fn falls_back_to_file_system_time_for_a_crw_without_a_capture_time() {
+        let file = tempfile::Builder::new().suffix(".crw").tempfile().unwrap();
+        std::fs::write(file.path(), crate::ciff::test_files::crw_captured_at(0)).unwrap();
+
+        let date = DateReader::new(DEFAULT_TIME_ZONE)
+            .read(file.path())
+            .unwrap();
+
+        assert_ne!(date.source, DateSource::Embedded);
     }
 
     #[test]

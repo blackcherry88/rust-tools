@@ -8,8 +8,8 @@ use std::str::FromStr;
 
 /// Lowercase extensions of still-image formats, including common camera RAW formats.
 const PHOTO_EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "heic", "heif", "avif", "webp", "gif", "tif", "tiff", "dng", "cr2",
-    "cr3", "nef", "arw", "raf", "orf", "rw2",
+    "jpg", "jpeg", "png", "heic", "heif", "avif", "webp", "gif", "tif", "tiff", "dng", "crw",
+    "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
 ];
 
 /// Lowercase extensions of video formats.
@@ -23,6 +23,9 @@ const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "m4v", "3gp", "avi", "mkv", "m
 pub struct MediaExtension(&'static str);
 
 impl MediaExtension {
+    /// Canon's RAW format before CR2, which keeps its metadata in CIFF rather than EXIF.
+    pub const CANON_CRW: Self = Self("crw");
+
     /// Every supported extension: photos first, then videos.
     pub fn all() -> impl Iterator<Item = Self> {
         PHOTO_EXTENSIONS
@@ -133,7 +136,9 @@ mod tests {
 
     #[test]
     fn recognizes_photos_and_videos_case_insensitively() {
-        for name in ["a.jpg", "b.JPEG", "c.HEIC", "d.Cr3", "e.mov", "f.MP4"] {
+        for name in [
+            "a.jpg", "b.JPEG", "c.HEIC", "d.Cr3", "e.mov", "f.MP4", "g.CRW",
+        ] {
             assert!(MediaSelection::All.selects(Path::new(name)), "{name}");
         }
     }
@@ -148,6 +153,10 @@ mod tests {
     #[test]
     fn parses_extensions_with_any_case_or_a_leading_dot() {
         assert_eq!(extensions(&["jpg", "JPG", ".Jpg"]), extensions(&["jpg"; 3]));
+        assert_eq!(
+            MediaExtension::of(Path::new("old.CRW")),
+            Some(MediaExtension::CANON_CRW)
+        );
     }
 
     #[test]
