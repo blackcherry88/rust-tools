@@ -35,7 +35,7 @@ photo-org organize ~/old ~/Photos --only jpg,jpeg,crw     # copy only these file
 
 **Choosing file types.** `--only` takes a comma-separated list of extensions and copies only files with those extensions. Matching ignores case and a leading dot, but is otherwise exact: `--only jpg` skips `.jpeg` files, so list both if you want both. Each extension must be a supported one (see below), so a typo stops the run before it starts. Skipped types are not counted in the summary. `--only` decides only which files are copied: duplicates are still checked against every file in the target folder, whatever its type.
 
-**Folder date.** Read from the file's metadata (EXIF `DateTimeOriginal`, the capture time in a Canon CRW file, or the video's creation time). If there is none, the file's creation time is used, then its modified time. Each output line says which source was used.
+**Folder date.** Read from the file's metadata (EXIF `DateTimeOriginal`, the capture time in a Canon CRW file, or the video's creation time). If there's no usable embedded date, `organize` uses the earlier of the filesystem creation and modification times. If only one is available, it uses that time. Each output line says which source was used.
 
 **Time zone.** Folder dates are computed in `--timezone` (an IANA name, default `America/Los_Angeles`), never in the computer's own zone, so a library gives the same result on any machine. Timestamps that record an exact moment (UTC, or with an offset) are converted to that zone. EXIF times without a zone are the camera's clock reading and are used as is. Use the same zone every time you add to a library.
 

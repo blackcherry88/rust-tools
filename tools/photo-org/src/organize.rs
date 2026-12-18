@@ -355,8 +355,7 @@ mod tests {
             organize(&self.source, &self.dest, options, |_| {}).unwrap()
         }
 
-        /// The single date folder all test files land in (they have no metadata,
-        /// so they are dated by their creation time: the current month, in the default zone).
+        /// The date folder for freshly written files without embedded dates.
         fn date_folder(&self) -> PathBuf {
             self.dest.join(
                 chrono::Utc::now()
@@ -726,10 +725,10 @@ mod tests {
         file_times::set_times(&source, FileTimes::new().set_modified(past)).unwrap();
         let original = fs::metadata(&source).unwrap();
 
-        // Moving mtime back can also move the creation date back (macOS does this),
-        // so take the destination from the report rather than assuming today.
-        let copied = fs::metadata(organize_one(&fixture, Options::default())).unwrap();
+        let copied_to = organize_one(&fixture, Options::default());
+        assert_eq!(copied_to, fixture.dest.join("2020/09/a.jpg"));
 
+        let copied = fs::metadata(copied_to).unwrap();
         assert_eq!(copied.modified().unwrap(), past);
         if cfg!(any(target_os = "macos", windows)) {
             assert_eq!(copied.created().unwrap(), original.created().unwrap());

@@ -10,7 +10,7 @@
 
 use std::fmt;
 use std::fs::{self, File};
-use std::io::BufReader;
+use std::io::{self, BufReader};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -42,7 +42,7 @@ impl CaptureDate {
     }
 }
 
-/// Where a [`CaptureDate`] was read from, from most to least trustworthy.
+/// Where a [`CaptureDate`] was read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DateSource {
     /// EXIF, CIFF (Canon CRW) or video container metadata embedded in the file.
@@ -81,8 +81,8 @@ impl DateReader {
 
     /// Returns the day `path` was captured.
     ///
-    /// Prefers metadata embedded in the file. Falls back to the file's creation
-    /// time, then its modification time, when the file has no usable metadata.
+    /// Prefers metadata embedded in the file. Falls back to the earliest
+    /// available filesystem creation or modification time.
     pub fn read(&mut self, path: &Path) -> Result<CaptureDate> {
         if let Some(date) = self.embedded_date(path) {
             return Ok(CaptureDate {
@@ -165,23 +165,29 @@ fn is_placeholder(time: NaiveDateTime) -> bool {
     PLACEHOLDER_TIMESTAMPS.contains(&time.and_utc().timestamp())
 }
 
-/// The file's creation time, or its modification time where creation time is
-/// unsupported, as a calendar day in `zone`.
+/// The earliest available filesystem timestamp as a calendar day in `zone`.
 fn file_system_date(path: &Path, zone: Tz) -> Result<CaptureDate> {
     let metadata =
         fs::metadata(path).with_context(|| format!("reading metadata of {}", path.display()))?;
-    let (time, source) = if let Ok(created) = metadata.created() {
-        (created, DateSource::FileCreated)
-    } else {
-        let modified = metadata
-            .modified()
-            .with_context(|| format!("reading modified time of {}", path.display()))?;
-        (modified, DateSource::FileModified)
-    };
+    let (time, source) = earliest_file_time(metadata.created().ok(), metadata.modified())
+        .with_context(|| format!("reading modified time of {}", path.display()))?;
     Ok(CaptureDate {
         date: date_in(time, zone),
         source,
     })
+}
+
+fn earliest_file_time(
+    created: Option<SystemTime>,
+    modified: io::Result<SystemTime>,
+) -> io::Result<(SystemTime, DateSource)> {
+    match (created, modified) {
+        (Some(created), Ok(modified)) if modified < created => {
+            Ok((modified, DateSource::FileModified))
+        }
+        (Some(created), _) => Ok((created, DateSource::FileCreated)),
+        (None, modified) => modified.map(|time| (time, DateSource::FileModified)),
+    }
 }
 
 fn date_in(time: SystemTime, zone: Tz) -> NaiveDate {
@@ -288,6 +294,36 @@ mod tests {
         assert_eq!(
             date_in(time, Europe::London),
             NaiveDate::from_ymd_opt(2024, 7, 3).unwrap()
+        );
+    }
+
+    #[test]
+    fn picks_the_earlier_file_time_with_creation_winning_ties() {
+        let earlier = SystemTime::UNIX_EPOCH;
+        let later = earlier + Duration::from_secs(1);
+
+        for (created, modified, source) in [
+            (later, earlier, DateSource::FileModified),
+            (earlier, later, DateSource::FileCreated),
+            (earlier, earlier, DateSource::FileCreated),
+        ] {
+            assert_eq!(
+                earliest_file_time(Some(created), Ok(modified)).unwrap(),
+                (earlier, source)
+            );
+        }
+    }
+
+    #[test]
+    fn uses_the_available_file_time_when_one_is_missing() {
+        let time = SystemTime::UNIX_EPOCH;
+        assert_eq!(
+            earliest_file_time(None, Ok(time)).unwrap(),
+            (time, DateSource::FileModified)
+        );
+        assert_eq!(
+            earliest_file_time(Some(time), Err(io::ErrorKind::Unsupported.into())).unwrap(),
+            (time, DateSource::FileCreated)
         );
     }
 

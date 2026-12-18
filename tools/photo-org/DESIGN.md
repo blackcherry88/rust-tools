@@ -137,7 +137,7 @@ A dry run must report duplicates and name clashes inside the batch without copyi
 
 For each media file under the source that `Options::selection` selects (sorted, skipping hidden entries and the destination itself if it is inside the source):
 
-1. **Date.** `DateReader` tries EXIF `DateTimeOriginal`/`CreateDate`, the CIFF capture time for `.crw` files, or the video `CreateDate`. If none is found, it uses the file creation time, then mtime. Times with an offset or in UTC are converted to the configured zone. Naive EXIF times are the camera's clock reading and are used as is. The 1904 and 1970 epoch placeholders count as missing.
+1. **Date.** `DateReader` tries EXIF `DateTimeOriginal`/`CreateDate`, the CIFF capture time for `.crw` files, or the video `CreateDate`. If none is found, it uses the earliest available filesystem creation or modification time, preferring creation time when they match. Times with an offset or in UTC are converted to the configured zone. Naive EXIF times are the camera's clock reading and are used as is. The 1904 and 1970 epoch placeholders count as missing.
 2. **Folder.** Look up the target folder's `FolderContents`, scanning the folder on first use.
 3. **Check.** As described above.
 4. **Name.** The first free name among `IMG.jpg`, `IMG_1.jpg`, …
